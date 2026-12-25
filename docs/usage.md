@@ -39,7 +39,7 @@ After an interruption, check whether the destination exists before retrying. An 
 
 ## Manage SD files
 
-Use the file management build and verify that `status` reports `"file_management":true`. Earlier streaming modules can still upload and download. See [offline upgrades](../README.md#update-or-remove).
+Use the file management build and verify that `status` reports `"file_management":true`. Earlier streaming modules can still upload and download. See [offline upgrades](../README.md#troubleshooting).
 
 | CLI (from the release directory) | MCP tool | Arguments |
 |---|---|---|
@@ -54,7 +54,7 @@ The management commands reject changes to the root and to these paths and their 
 
 ## Updates and rebooting
 
-For older versions, follow the [offline upgrade steps](../README.md#update-or-remove). Confirm `"development":true` on the Iowa V2. Any attached USB host can now capture the screen, send input, replace executable code and request a reboot. Only connect trusted computers.
+For older versions, follow the [offline upgrade steps](../README.md#troubleshooting). Confirm `"development":true` on the Iowa V2. Any attached USB host can now capture the screen, send input, replace executable code and request a reboot. Only connect trusted computers.
 
 | CLI | MCP |
 |---|---|

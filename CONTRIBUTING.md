@@ -28,7 +28,7 @@ podman run --rm --network=none -v "$PWD/switch:/src:Z" -w /src \
 
 With a local devkitPro installation and Python 3 use `make -C switch -B` instead. Include both license files from `switch/build/` with the sysmodule.
 
-The Linux executable is `target/release/nx-connect`. The SD card layout is in `switch/build/sd/`. Follow the [installation instructions](README.md#install-in-three-steps) to test on hardware.
+The Linux executable is `target/release/nx-connect`. The SD card layout is in `switch/build/sd/`. Follow the [installation instructions](README.md#install) to test on hardware.
 
 ## Before opening a pull request
 
