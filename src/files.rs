@@ -106,6 +106,16 @@ impl Transfer {
         parse_reply(&self.packet, &self.reply[..n])
     }
 
+    pub(crate) fn list_dir(&mut self, path: &str) -> HostResult<Vec<Value>> {
+        let mut body = self.control(Action::List as u8, 0, path.as_bytes())?;
+        let mut entries = Vec::new();
+        while !body.is_empty() {
+            parse_page(body, &mut entries)?;
+            body = self.control(NEXT, 0, &[])?;
+        }
+        Ok(entries)
+    }
+
     pub(crate) fn copy(
         &mut self,
         remote: &str,
@@ -199,15 +209,10 @@ pub fn manage(action: Action, path: &str, dest: Option<&str>) -> HostResult<Valu
         payload.extend_from_slice(target.as_bytes());
     }
     let mut tx = Transfer::open(true)?;
-    let mut body = tx.control(action as u8, split, &payload)?;
     if matches!(action, Action::List) {
-        let mut entries = Vec::new();
-        while !body.is_empty() {
-            parse_page(body, &mut entries)?;
-            body = tx.control(NEXT, 0, &[])?;
-        }
-        return Ok(json!({"path":path,"entries":entries}));
+        return Ok(json!({"path":path,"entries":tx.list_dir(path)?}));
     }
+    tx.control(action as u8, split, &payload)?;
     Ok(json!({"ok":true,"path":path,"destination":dest}))
 }
 

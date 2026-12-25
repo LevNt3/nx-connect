@@ -32,7 +32,8 @@ fn decode(request: &[u8; 16], reply: &[u8]) -> HostResult<Value> {
         "firmware":format!("{}.{}.{}",reply[17],reply[18],reply[19]),
         "battery_percent":battery, "file_transfer":reply[21]>=1,
         "transfer_version":reply[21], "file_management":reply[22]==1,
-        "development":reply[23]>=1, "controller":reply[23]>=2, "install":reply[23]>=3
+        "development":reply[23]>=1, "controller":reply[23]>=2, "install":reply[23]>=3,
+        "boot_select":reply[23]>=4
     }))
 }
 
@@ -193,6 +194,14 @@ struct Confirm {
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
+struct RebootArgs {
+    /// Must be true to reboot the console.
+    confirm: bool,
+    /// Optional boot target: Hekate entry name, ID, list:idx (e.g. "0:1", "1:1"), "hekate", or "ums". Defaults to Atmosphere emuMMC.
+    target: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 struct ControllerArgs {
     /// Ordered sequence of 1..=32 virtual Pro Controller input steps (total duration <= 25s).
     steps: Vec<dev::InputStep>,
@@ -256,13 +265,27 @@ impl Server {
     }
 
     #[tool(
-        description = "Request a one-time Atmosphere PKG3 emuMMC boot. Wait up to 120s for disconnect and expected build. Inspect a screenshot afterward."
+        description = "List discovered Hekate boot entries from /bootloader/hekate_ipl.ini and /bootloader/ini/*.ini without modifying bootloader defaults."
     )]
-    async fn device_reboot(&self, Parameters(args): Parameters<Confirm>) -> Result<String, String> {
+    async fn boot_entries(&self) -> Result<String, String> {
+        dev_job(dev::boot_entries).await
+    }
+
+    #[tool(
+        description = "Request a one-time Mariko RTC boot to Atmosphere emuMMC (default) or a specified Hekate entry, 'hekate' menu, or 'ums'. Leaves Hekate defaults unchanged. Wait up to 120s for Atmosphere reconnect."
+    )]
+    async fn device_reboot(
+        &self,
+        Parameters(args): Parameters<RebootArgs>,
+    ) -> Result<String, String> {
         if !args.confirm {
             return Err("restart requires confirm=true".into());
         }
-        dev_job(dev::reboot).await
+        tokio::task::spawn_blocking(move || dev::reboot(args.target.as_deref()))
+            .await
+            .map_err(|e| e.to_string())?
+            .map(|v| v.to_string())
+            .map_err(|e| e.to_string())
     }
 
     #[tool(
@@ -406,7 +429,11 @@ async fn main() -> HostResult<()> {
             println!("{}", install::install_title(path.as_ref(), storage)?)
         }
         [cmd] if cmd == "titles" => println!("{}", install::list_titles()?),
-        [cmd, yes] if cmd == "reboot" && yes == "--yes" => println!("{}", dev::reboot()?),
+        [cmd] if cmd == "boot-entries" => println!("{}", dev::boot_entries()?),
+        [cmd, yes] if cmd == "reboot" && yes == "--yes" => println!("{}", dev::reboot(None)?),
+        [cmd, yes, target] if cmd == "reboot" && yes == "--yes" => {
+            println!("{}", dev::reboot(Some(target))?)
+        }
         [cmd, path] if cmd == "update" => println!("{}", dev::update(path.as_ref())?),
 
         [cmd] if cmd == "ls" => println!("{}", files::manage(Action::List, "/", None)?),
@@ -441,7 +468,7 @@ async fn main() -> HostResult<()> {
         }
         _ => {
             return Err(
-                "usage: nx-connect status | watch | mcp | push LOCAL /SD | pull /SD LOCAL | ls [/SD] | mkdir /SD | mv /FROM /TO | rm --yes /SD | build-id | update EXEFS.NSP | reboot --yes | screenshot NEW.jpg | unlock --yes | input STEP... | detach | install [--sd|--nand] FILE | titles".into(),
+                "usage: nx-connect status | watch | mcp | push LOCAL /SD | pull /SD LOCAL | ls [/SD] | mkdir /SD | mv /FROM /TO | rm --yes /SD | build-id | update EXEFS.NSP | boot-entries | reboot --yes [TARGET] | screenshot NEW.jpg | unlock --yes | input STEP... | detach | install [--sd|--nand] FILE | titles".into(),
             );
         }
     }
@@ -463,13 +490,14 @@ mod tests {
         assert_eq!(s["file_transfer"], false);
         assert_eq!(s["transfer_version"], 0);
         reply[21] = 2;
-        reply[23] = 3;
+        reply[23] = 4;
         let s2 = decode(req, &reply).unwrap();
         assert_eq!(s2["file_transfer"], true);
         assert_eq!(s2["transfer_version"], 2);
         assert_eq!(s2["development"], true);
         assert_eq!(s2["controller"], true);
         assert_eq!(s2["install"], true);
+        assert_eq!(s2["boot_select"], true);
         reply[21] = 0;
         reply[23] = 0;
         assert!(decode(req, &reply[..23]).is_err());

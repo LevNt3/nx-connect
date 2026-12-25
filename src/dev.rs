@@ -256,6 +256,10 @@ fn installed(tx: &mut Transfer) -> HostResult<NamedTempFile> {
 
 pub fn update(path: &Path) -> HostResult<Value> {
     let mut tx = open()?;
+    let cfg = discover_boot_config(&mut tx)?;
+    if !cfg.entries.iter().any(|e| e.kind == "atmosphere-emummc") {
+        return Err("refusing update: no Atmosphere emuMMC entry found in hekate_ipl.ini".into());
+    }
     let candidate = fs::read(path)?;
     let new_id = package_id(&candidate)?;
     let current = installed(&mut tx)?;
@@ -304,10 +308,325 @@ pub fn update(path: &Path) -> HostResult<Value> {
     Ok(json!({"backup":backup,"installed":new_id,"running":old_id,"reboot_required":true}))
 }
 
-pub fn reboot() -> HostResult<Value> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BootEntry {
+    name: String,
+    source: String,
+    autoboot_list: u8,
+    autoboot_idx: u16,
+    kind: &'static str,
+    emummcforce: bool,
+    stock: bool,
+    id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct BootConfig {
+    default_autoboot: u16,
+    default_list: u8,
+    entries: Vec<BootEntry>,
+}
+
+fn classify_entry(kvs: &[(String, String)]) -> (&'static str, bool, bool, Option<String>) {
+    let mut emummcforce = false;
+    let mut emummc_disabled = false;
+    let mut stock = false;
+    let mut has_pkg3 = false;
+    let mut has_l4t = false;
+    let mut has_payload = false;
+    let mut id = None;
+    for (k, v) in kvs {
+        match k.as_str() {
+            "emummcforce" => emummcforce = v == "1",
+            "emummc_force_disable" => emummc_disabled = v == "1",
+            "stock" => stock = v == "1",
+            "pkg3" | "fss0" => has_pkg3 = true,
+            "l4t" => has_l4t = v == "1",
+            "payload" => has_payload = true,
+            "id" => id = Some(v.clone()),
+            _ => {}
+        }
+    }
+    let kind = if has_l4t {
+        "l4t"
+    } else if has_payload {
+        "payload"
+    } else if stock {
+        "stock"
+    } else if has_pkg3 && emummcforce && !emummc_disabled {
+        "atmosphere-emummc"
+    } else if has_pkg3 {
+        "atmosphere-sysmmc"
+    } else {
+        "other"
+    };
+    (kind, emummcforce && !emummc_disabled, stock, id)
+}
+
+fn parse_hekate_ini(
+    text: &str,
+    source: &str,
+    list: u8,
+    next_idx: &mut u16,
+    default_cfg: Option<&mut (u16, u8)>,
+    out: &mut Vec<BootEntry>,
+) {
+    let mut section: Option<String> = None;
+    let mut kvs: Vec<(String, String)> = Vec::new();
+    let mut cfg_seen = false;
+    let mut default_cfg = default_cfg;
+
+    let mut flush = |sec: Option<String>, kvs: &mut Vec<(String, String)>| {
+        let Some(name) = sec else {
+            kvs.clear();
+            return;
+        };
+        if name == "config" {
+            if !cfg_seen {
+                cfg_seen = true;
+                if let Some(def) = default_cfg.as_deref_mut() {
+                    for (k, v) in kvs.iter() {
+                        if k == "autoboot" {
+                            def.0 = v.parse().unwrap_or(0);
+                        } else if k == "autoboot_list" {
+                            def.1 = v.parse().unwrap_or(0);
+                        }
+                    }
+                }
+            }
+            kvs.clear();
+            return;
+        }
+        let idx = *next_idx;
+        *next_idx += 1;
+        let (kind, emummcforce, stock, id) = classify_entry(kvs);
+        out.push(BootEntry {
+            name,
+            source: source.to_string(),
+            autoboot_list: list,
+            autoboot_idx: idx,
+            kind,
+            emummcforce,
+            stock,
+            id,
+        });
+        kvs.clear();
+    };
+
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') || line.starts_with('{')
+        {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            flush(section.take(), &mut kvs);
+            section = Some(name.trim().to_string());
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            kvs.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+        }
+    }
+    flush(section.take(), &mut kvs);
+}
+
+fn read_sd_text(tx: &mut Transfer, path: &str) -> HostResult<String> {
+    let tmp = NamedTempFile::new()?;
+    tx.copy(path, tmp.reopen()?, false, 0)?;
+    Ok(fs::read_to_string(tmp.path())?)
+}
+
+fn discover_boot_config(tx: &mut Transfer) -> HostResult<BootConfig> {
+    let main_text = read_sd_text(tx, "/bootloader/hekate_ipl.ini")?;
+    let mut entries = Vec::new();
+    let mut default_pair = (0u16, 0u8);
+    let mut idx = 1u16;
+    parse_hekate_ini(
+        &main_text,
+        "hekate_ipl.ini",
+        0,
+        &mut idx,
+        Some(&mut default_pair),
+        &mut entries,
+    );
+
+    // Hekate parses /bootloader/ini/*.ini sorted in ASCII order (DIR_ASCII_ORDER), skipping dotfiles.
+    if let Ok(arr) = tx.list_dir("/bootloader/ini") {
+        let mut ini_names: Vec<String> = arr
+            .iter()
+            .filter(|e| e["type"] == "file")
+            .filter_map(|e| e["name"].as_str())
+            .filter(|n| !n.starts_with('.') && n.to_ascii_lowercase().ends_with(".ini"))
+            .map(str::to_string)
+            .collect();
+        ini_names.sort();
+        let mut list_idx = 1u16;
+        for name in ini_names {
+            let text = read_sd_text(tx, &format!("/bootloader/ini/{name}"))?;
+            parse_hekate_ini(
+                &text,
+                &format!("ini/{name}"),
+                1,
+                &mut list_idx,
+                None,
+                &mut entries,
+            );
+        }
+    }
+
+    Ok(BootConfig {
+        default_autoboot: default_pair.0,
+        default_list: default_pair.1,
+        entries,
+    })
+}
+
+pub fn boot_entries() -> HostResult<Value> {
     let mut tx = open()?;
-    let expected = package_id(&fs::read(installed(&mut tx)?.path())?)?;
-    let result = tx.control(REBOOT, 0, &[]).map(|_| ());
+    let cfg = discover_boot_config(&mut tx)?;
+    let list: Vec<Value> = cfg
+        .entries
+        .iter()
+        .map(|e| {
+            json!({
+                "name": e.name,
+                "source": e.source,
+                "autoboot_list": e.autoboot_list,
+                "autoboot_idx": e.autoboot_idx,
+                "rtc_selectable": e.autoboot_idx <= 15,
+                "kind": e.kind,
+                "emummcforce": e.emummcforce,
+                "stock": e.stock,
+                "id": e.id,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "default_autoboot": cfg.default_autoboot,
+        "default_autoboot_list": cfg.default_list,
+        "special_targets": ["hekate", "ums"],
+        "entries": list
+    }))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RebootPlan {
+    reason: u8,
+    idx: u8,
+    list: u8,
+    label: String,
+    expect_nx_connect: bool,
+}
+
+fn resolve_reboot_target(cfg: &BootConfig, target: Option<&str>) -> HostResult<RebootPlan> {
+    if let Some(raw) = target {
+        let q = raw.trim();
+        let lower = q.to_ascii_lowercase();
+        if matches!(lower.as_str(), "hekate" | "menu" | "nyx") {
+            return Ok(RebootPlan {
+                reason: 2,
+                idx: 0,
+                list: 0,
+                label: "Hekate menu".into(),
+                expect_nx_connect: false,
+            });
+        }
+        if matches!(lower.as_str(), "ums" | "ums-sd" | "sd-ums") {
+            return Ok(RebootPlan {
+                reason: 3,
+                idx: 0,
+                list: 0,
+                label: "Hekate SD UMS".into(),
+                expect_nx_connect: false,
+            });
+        }
+        let matched: Vec<&BootEntry> = if let Some((l, i)) = q.split_once(':') {
+            let list: u8 = l.parse()?;
+            let idx: u16 = i.parse()?;
+            cfg.entries
+                .iter()
+                .filter(|e| e.autoboot_list == list && e.autoboot_idx == idx)
+                .collect()
+        } else {
+            let exact: Vec<&BootEntry> = cfg
+                .entries
+                .iter()
+                .filter(|e| {
+                    e.name.eq_ignore_ascii_case(q)
+                        || e.id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(q))
+                })
+                .collect();
+            if !exact.is_empty() {
+                exact
+            } else {
+                cfg.entries
+                    .iter()
+                    .filter(|e| e.name.to_ascii_lowercase().contains(&lower))
+                    .collect()
+            }
+        };
+        if matched.is_empty() {
+            return Err(format!("no Hekate boot entry matching {q:?}").into());
+        }
+        if matched.len() > 1 {
+            let names: Vec<_> = matched.iter().map(|e| e.name.as_str()).collect();
+            return Err(format!("ambiguous boot target {q:?}; matches: {names:?}").into());
+        }
+        let e = matched[0];
+        if e.autoboot_idx == 0 || e.autoboot_idx > 15 {
+            return Err(format!(
+                "entry {:?} index {} exceeds Mariko RTC 1..=15 limit",
+                e.name, e.autoboot_idx
+            )
+            .into());
+        }
+        return Ok(RebootPlan {
+            reason: 1,
+            idx: e.autoboot_idx as u8,
+            list: e.autoboot_list,
+            label: e.name.clone(),
+            expect_nx_connect: matches!(e.kind, "atmosphere-emummc" | "atmosphere-sysmmc"),
+        });
+    }
+
+    let emummc: Vec<&BootEntry> = cfg
+        .entries
+        .iter()
+        .filter(|e| e.kind == "atmosphere-emummc" && e.autoboot_idx <= 15)
+        .collect();
+    if emummc.len() != 1 {
+        return Err("could not uniquely identify an Atmosphere emuMMC entry; specify target explicitly".into());
+    }
+    let e = emummc[0];
+    Ok(RebootPlan {
+        reason: 1,
+        idx: e.autoboot_idx as u8,
+        list: e.autoboot_list,
+        label: e.name.clone(),
+        expect_nx_connect: true,
+    })
+}
+
+pub fn reboot(target: Option<&str>) -> HostResult<Value> {
+    let mut tx = open()?;
+    let boot_select = tx.usb.status()?["boot_select"] == true;
+    let cfg = discover_boot_config(&mut tx)?;
+    let plan = resolve_reboot_target(&cfg, target)?;
+    if !boot_select && (plan.reason != 1 || plan.idx != 1 || plan.list != 0) {
+        return Err("update NX Connect to Phase 3 before selecting non-default boot targets".into());
+    }
+    let expected = if plan.expect_nx_connect {
+        Some(package_id(&fs::read(installed(&mut tx)?.path())?)?)
+    } else {
+        None
+    };
+    let payload = if boot_select {
+        vec![plan.reason, plan.idx, plan.list]
+    } else {
+        vec![]
+    };
+    let result = tx.control(REBOOT, 0, &payload).map(|_| ());
     if let Err(e) = result {
         if !matches!(
             e.downcast_ref::<rusb::Error>(),
@@ -319,22 +638,46 @@ pub fn reboot() -> HostResult<Value> {
     drop(tx);
     let start = Instant::now();
     let mut disconnected = false;
-    while start.elapsed() < Duration::from_secs(120) {
+    let wait_limit = if expected.is_some() {
+        Duration::from_secs(120)
+    } else {
+        Duration::from_secs(30)
+    };
+    while start.elapsed() < wait_limit {
         std::thread::sleep(Duration::from_millis(500));
         if !disconnected {
             disconnected = matches!(crate::connect(), Ok(None));
+            if disconnected && expected.is_none() {
+                return Ok(json!({
+                    "reboot_accepted": true,
+                    "disconnected": true,
+                    "requested": plan.label,
+                    "rtc": {"reason": plan.reason, "autoboot_idx": plan.idx, "autoboot_list": plan.list},
+                    "outcome": "external_os_unverified"
+                }));
+            }
             continue;
         }
-        if let Ok(id) = open().and_then(|mut t| running(&mut t)) {
-            if id != expected {
-                return Err(format!("expected {expected}, running {id}").into());
+        if let Some(ref exp) = expected {
+            if let Ok(id) = open().and_then(|mut t| running(&mut t)) {
+                if id != *exp {
+                    return Err(format!("expected {exp}, running {id}").into());
+                }
+                return Ok(json!({
+                    "reconnected": true,
+                    "running": id,
+                    "requested": plan.label,
+                    "rtc": {"reason": plan.reason, "autoboot_idx": plan.idx, "autoboot_list": plan.list},
+                    "home_verified": false
+                }));
             }
-            return Ok(
-                json!({"reconnected":true,"running":id,"requested":"Atmosphere PKG3 emuMMC","home_verified":false}),
-            );
         }
     }
-    Err("boot outcome unknown after 120 seconds. Check console before retrying".into())
+    Err(format!(
+        "boot outcome unknown after {} seconds. Check console before retrying",
+        wait_limit.as_secs()
+    )
+    .into())
 }
 
 #[cfg(test)]
@@ -380,5 +723,72 @@ mod tests {
             parse_step_spec("a@10000,0").unwrap(),
         ];
         assert!(encode_steps(&long).is_err());
+    }
+
+    #[test]
+    fn parses_hekate_entries_and_resolves_targets() {
+        let main_ini = "\
+[config]
+autoboot=0
+updater2p=1
+
+{-- CFW --}
+[Atmosphere PKG3 emuMMC]
+pkg3=atmosphere/package3
+emummcforce=1
+
+[Atmosphere PKG3 sysMMC]
+pkg3=atmosphere/package3
+emummc_force_disable=1
+
+[Stock sysMMC]
+pkg3=atmosphere/package3
+emummc_force_disable=1
+stock=1
+";
+        let extra_ini = "\
+[Switchroot Android]
+l4t=1
+id=SWANDR
+
+[Windows UEFI]
+payload=bootloader/payloads/uefi.bin
+";
+        let mut entries = Vec::new();
+        let mut def = (0, 0);
+        let mut idx = 1;
+        parse_hekate_ini(main_ini, "hekate_ipl.ini", 0, &mut idx, Some(&mut def), &mut entries);
+        let mut list_idx = 1;
+        parse_hekate_ini(extra_ini, "ini/01-android.ini", 1, &mut list_idx, None, &mut entries);
+        let cfg = BootConfig {
+            default_autoboot: def.0,
+            default_list: def.1,
+            entries,
+        };
+        assert_eq!(cfg.entries.len(), 5);
+        assert_eq!(cfg.entries[0].kind, "atmosphere-emummc");
+        assert_eq!(cfg.entries[2].kind, "stock");
+        assert_eq!(cfg.entries[3].kind, "l4t");
+        assert_eq!(cfg.entries[4].kind, "payload");
+
+        let default_plan = resolve_reboot_target(&cfg, None).unwrap();
+        assert_eq!((default_plan.reason, default_plan.idx, default_plan.list), (1, 1, 0));
+        assert!(default_plan.expect_nx_connect);
+
+        let android = resolve_reboot_target(&cfg, Some("android")).unwrap();
+        assert_eq!((android.reason, android.idx, android.list), (1, 1, 1));
+        assert!(!android.expect_nx_connect);
+
+        let by_id = resolve_reboot_target(&cfg, Some("SWANDR")).unwrap();
+        assert_eq!(by_id.label, "Switchroot Android");
+
+        let hekate = resolve_reboot_target(&cfg, Some("hekate")).unwrap();
+        assert_eq!((hekate.reason, hekate.idx, hekate.list), (2, 0, 0));
+
+        let ums = resolve_reboot_target(&cfg, Some("ums")).unwrap();
+        assert_eq!((ums.reason, ums.idx, ums.list), (3, 0, 0));
+
+        assert!(resolve_reboot_target(&cfg, Some("atmosphere")).is_err()); // ambiguous
+        assert!(resolve_reboot_target(&cfg, Some("missing")).is_err());
     }
 }

@@ -161,23 +161,24 @@ static Result alarms(I2cSession *s, u8 data[14], bool write) {
     return 0;
 }
 
-static Result restart(I2cSession *s) {
+static Result restart(I2cSession *s, u8 reason, u8 idx, u8 list) {
     u8 saved[14], next[14], check[14];
     TRY(alarms(s, saved, false));
     for (int i = 0; i < 14; ++i) next[i] = saved[i] & 0x7f;
+    u16 raw = (u16)(reason & 0xf) | ((u16)(idx & 0xf) << 4) | ((u16)(list & 1) << 8);
     next[3] = next[10] = 0x77;
-    next[5] = 0x11; // REBOOT_REASON_SELF, first hekate_ipl.ini entry.
-    next[12] = 0;
+    next[5] = raw & 0x3f;
+    next[12] = (raw >> 6) & 0x3f;
     Result rc = alarms(s, next, true);
     if (R_SUCCEEDED(rc)) rc = alarms(s, check, false);
     if (R_SUCCEEDED(rc) && (check[3] != 0x77 || check[10] != 0x77 ||
-                            check[5] != 0x11 || check[12] != 0)) rc = RTC_FAILED;
+                            check[5] != next[5] || check[12] != next[12])) rc = RTC_FAILED;
     if (R_SUCCEEDED(rc)) rc = spsmShutdown(true);
     if (R_FAILED(rc) && R_FAILED(alarms(s, saved, true))) return RTC_FAILED;
     return rc;
 }
 
-static Result reboot(void) {
+static Result reboot(u8 reason, u8 idx, u8 list) {
     pad_detach();
     TRY(spsmInitialize());
     Result rc = i2cInitialize();
@@ -185,7 +186,7 @@ static Result reboot(void) {
         I2cSession session;
         rc = i2cOpenSession(&session, I2cDevice_Max77620Rtc);
         if (R_SUCCEEDED(rc)) {
-            rc = restart(&session);
+            rc = restart(&session, reason, idx, list);
             i2csessionClose(&session);
         }
         i2cExit();
@@ -251,10 +252,24 @@ static Result install(FsFileSystem *sd, const u8 *hashes) {
     return rc;
 }
 
+static Result has_hekate_ini(FsFileSystem *sd) {
+    char path[FS_MAX_PATH] = "/bootloader/hekate_ipl.ini";
+    FsFile file;
+    TRY(fsFsOpenFile(sd, path, FsOpenMode_Read, &file));
+    s64 size = 0;
+    Result rc = fsFileGetSize(&file, &size);
+    fsFileClose(&file);
+    return R_SUCCEEDED(rc) && size > 0 && size <= 65536 ? 0 : WRONG_BOOT;
+}
+
 Result dev_request(FsFileSystem *sd, u8 *p, u32 len, u32 *out) {
     const u8 op = p[28];
     if (op == INPUT) return pad_input(p + 32, len);
-    if (len != (op == INSTALL ? 64 : 0)) return BAD_IMAGE;
+    if (op == REBOOT) {
+        if (len != 0 && len != 3) return BAD_IMAGE;
+    } else if (len != (op == INSTALL ? 64 : 0)) {
+        return BAD_IMAGE;
+    }
     if (op == BUILD_ID) {
         // The linker places the SHA-1 build ID 16 bytes into the GNU note.
         const u8 *id;
@@ -276,12 +291,16 @@ Result dev_request(FsFileSystem *sd, u8 *p, u32 len, u32 *out) {
     if (R_FAILED(rc) || model != SetSysProductModel_Iowa) return WRONG_BOOT;
     TRY(idle());
     if (op == UNLOCK) return tap_four();
-    // Pin the reviewed Mariko configuration, including emummcforce=1 in slot 1.
-    static const u8 ini_hash[32] = {
-        0x08,0xf1,0xa1,0x7a,0x58,0x8c,0xaa,0xbd,0x06,0xcd,0xdb,0x7d,0x63,0x42,0x28,0x45,
-        0x89,0xdd,0xba,0x25,0x3e,0x23,0x74,0x5a,0xb0,0x3a,0x27,0xc3,0xe2,0xec,0x46,0x85
-    };
-    if (R_FAILED(verify(sd, "/bootloader/hekate_ipl.ini", ini_hash, false))) return WRONG_BOOT;
+    if (R_FAILED(has_hekate_ini(sd))) return WRONG_BOOT;
     if (op == INSTALL) return install(sd, p + 32);
-    return reboot();
+    u8 reason = 1, idx = 1, list = 0;
+    if (len == 3) {
+        reason = p[32];
+        idx = p[33];
+        list = p[34];
+        bool ok = (reason == 1 && idx >= 1 && idx <= 15 && list <= 1) ||
+                  ((reason == 2 || reason == 3) && idx == 0 && list == 0);
+        if (!ok) return BAD_IMAGE;
+    }
+    return reboot(reason, idx, list);
 }

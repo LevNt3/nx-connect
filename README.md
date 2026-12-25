@@ -44,7 +44,8 @@ The earlier module cannot replace itself. Upgrade once using the offline steps a
 |---|---|
 | `build-id` | `device_build` |
 | `update switch/build/sd/atmosphere/contents/420000004e584301/exefs.nsp` | `device_update` |
-| `reboot --yes` | `device_reboot` |
+| `boot-entries` | `boot_entries` |
+| `reboot --yes [TARGET]` | `device_reboot` (`target` optional) |
 | `screenshot NEW.jpg` | `screenshot` returns a JPEG |
 | `unlock --yes` | `device_unlock` |
 | `input STEP...` | `controller_input` |
@@ -52,7 +53,7 @@ The earlier module cannot replace itself. Upgrade once using the offline steps a
 | `install [--sd\|--nand] FILE` | `game_install` (`confirm: true`) |
 | `titles` | `title_list` |
 
-For MCP set `NX_BUILD` to the trusted package path at server launch. Update, reboot and unlock require `confirm: true`. Close games first. Update and reboot require the exact reviewed Hekate configuration with **Atmosphere PKG3 emuMMC** in slot 1 and emuMMC forced. Even formatting changes block these commands. The reboot request uses Mariko RTC alarms and leaves the default unchanged.
+For MCP set `NX_BUILD` to the trusted package path at server launch. Update, reboot and unlock require `confirm: true`. Close games first. `boot-entries` dynamically parses `/bootloader/hekate_ipl.ini` and `/bootloader/ini/*.ini` (ASCII order, matching Hekate) without modifying defaults. `update` verifies an Atmosphère emuMMC entry exists before staging; `reboot --yes` defaults to that Atmosphère emuMMC entry, or accepts any entry name/ID/`list:idx` (`0:1`, `1:1`, up to index 15 via Mariko RTC), `hekate` (Hekate menu), or `ums` (SD UMS). Non-Atmosphère targets confirm USB disconnect and report `external_os_unverified` until that OS provides evidence.
 
 1. Update with a trusted NX Connect package (up to 256 KiB). The host checks the running build, saves and verifies the old file under `~/.local/state/nx-connect/backups/`, then stages a snapshot. The module checks both hashes and keeps the previous file as `backup-*` beside the live file. The host reads back the replacement. If unchanged, no update is needed.
 2. After successful verification, request reboot. Allow over 120 seconds for the MCP call. The host checks USB disappearance, reconnection and the expected executable ID. This alone cannot establish the active NAND or HOME state.
@@ -114,7 +115,9 @@ Phase 2.5 passed end-to-end hardware verification on the V2 in flight mode: `upd
 
 General controller emulation (`"controller":true`, build `cf0b48f6…`) was deployed via USB self-update and verified on the V2 in flight mode: CLI multi-step D-pad (`right right`), left analog stick (`lstick:32767,0@120`), timed `home@1100` hold (opening Quick Settings), and MCP `controller_input` (`B` + `LEFT` ×3) + `controller_detach` all matched visual screenshot verification and cleanly restored the handheld icon.
 
-Background game installation (`"install":true`, build `58aef992…`) was deployed via zero-touch USB self-update, reboot, and autonomous lock-screen unlock to HOME on the V2 in flight mode. Live CLI `titles` and MCP `title_list` verified `ns:am2` access (listing 7 installed titles) and MCP `game_install` `confirm=true` enforcement; unit tests verified NSP/XCI parsing and solid + `NCZBLOCK` NSZ Zstd/AES-128-CTR decompression. End-to-end live package install awaits a user-supplied test NSP/NSZ/XCI.
+Background game installation (`"install":true`, build `efabc203…`) passed end-to-end hardware verification on the V2 in flight mode: streamed both a 53 MiB Base NSZ (`0100cd801ce5e000` v0, 83.0 MiB uncompressed, 4 NCAs + 1 ticket in 4.65 s = 17.9 MiB/s) and a 37 MiB 173-section Update NSZ (`0100cd801ce5e800` v851968, 84.6 MiB uncompressed, 4 NCAs + 1 ticket in 4.58 s = 18.5 MiB/s) directly to SD; verified via CLI `titles` / MCP `title_list`, HOME menu screenshot, and Software Information (`Ver. 1.1.3`).
+
+Phase 3 dynamic Hekate discovery and targeted Mariko RTC reboot (`"boot_select":true`, build `fb965d40…`) passed hardware verification on the V2 in flight mode: CLI `boot-entries` and MCP `boot_entries` discovered all 3 `hekate_ipl.ini` entries dynamically; `reboot --yes "Atmosphere PKG3 emuMMC"` exercised the 3-byte `[reason, idx, list]` RTC path, reconnected in ~25 s running `fb965d40…`, unlocked to HOME, and MCP `device_reboot` rejected both `confirm=false` and unknown targets.
 
 The module starts at boot and may contend with other USB services. Have a way to access the SD card independently before testing.
 

@@ -55,7 +55,7 @@ int main(void) {
         }
         io_buf[0][21] = 2; // Streamed file transfer support.
         io_buf[0][22] = 1; // File management.
-        io_buf[0][23] = model == SetSysProductModel_Iowa ? 3 : 0;
+        io_buf[0][23] = model == SetSysProductModel_Iowa ? 4 : 0;
         usbCommsWrite(io_buf[0], 24);
     }
 }

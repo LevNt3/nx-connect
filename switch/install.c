@@ -74,7 +74,7 @@ static Result nca_begin(const u8 *data, u32 len, u8 *reply, u32 *out) {
     u64 size;
     memcpy(&cid, data + 1, 16);
     memcpy(&size, data + 17, 8);
-    if (size < 0x4000) return INST_BAD;
+    if (size < 0xC00) return INST_BAD;
 
     install_reset();
     TRY(ensure_ncm());
@@ -276,7 +276,7 @@ static Result commit_cnmt(const u8 *data, u32 len, u8 *reply, u32 *out) {
     u64 cnmt_size;
     memcpy(&cnmt_id, data + 1, 16);
     memcpy(&cnmt_size, data + 17, 8);
-    if (cnmt_size < 0x4000) return INST_BAD;
+    if (cnmt_size < 0xC00) return INST_BAD;
 
     TRY(ensure_ncm());
     NcmContentStorage cs;
