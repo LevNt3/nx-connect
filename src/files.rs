@@ -9,9 +9,9 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-const STREAM_CHUNK: usize = 256 * 1024;
+pub(crate) const STREAM_CHUNK: usize = 256 * 1024;
 const CONTROL_SIZE: usize = 4096;
-const TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
 const PUT: u8 = 1;
 const GET: u8 = 2;
 const FINISH: u8 = 5;
@@ -53,6 +53,10 @@ fn parse_reply<'a>(req: &[u8], reply: &'a [u8]) -> HostResult<&'a [u8]> {
             return Err("restore failed. Do not reboot. Restore the host backup via UMS".into());
         }
         0xff00000a => return Err("RTC verification failed. Check Hekate manually".into()),
+        0xff00000b => return Err("invalid game install request or CNMT metadata".into()),
+        0xff00000c => return Err("required NCA missing from Switch content storage".into()),
+        0xff00000d => return Err("Switch ticket import (ES) failed".into()),
+        0xff00000e => return Err("Switch application record registration (NS) failed".into()),
         0x202 => return Err("SD path not found".into()),
         0x402 => return Err("SD destination already exists".into()),
         _ => return Err(format!("Switch filesystem error 0x{rc:08x}").into()),

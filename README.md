@@ -47,6 +47,10 @@ The earlier module cannot replace itself. Upgrade once using the offline steps a
 | `reboot --yes` | `device_reboot` |
 | `screenshot NEW.jpg` | `screenshot` returns a JPEG |
 | `unlock --yes` | `device_unlock` |
+| `input STEP...` | `controller_input` |
+| `detach` | `controller_detach` |
+| `install [--sd\|--nand] FILE` | `game_install` (`confirm: true`) |
+| `titles` | `title_list` |
 
 For MCP set `NX_BUILD` to the trusted package path at server launch. Update, reboot and unlock require `confirm: true`. Close games first. Update and reboot require the exact reviewed Hekate configuration with **Atmosphere PKG3 emuMMC** in slot 1 and emuMMC forced. Even formatting changes block these commands. The reboot request uses Mariko RTC alarms and leaves the default unchanged.
 
@@ -55,6 +59,32 @@ For MCP set `NX_BUILD` to the trusted package path at server launch. Update, reb
 3. Inspect a fresh screenshot. Only send the four A presses if the initial lock screen is clearly visible. Skip input on HOME. If the image is unclear or another prompt appears, stop. Verify HOME with another screenshot before testing.
 
 If an operation times out, inspect the console and installed file before retrying. Power loss between renames or a bad build can leave NX Connect unavailable. Restore the previous `exefs.nsp` via Hekate UMS or an SD reader. There is no automatic crash recovery.
+
+## Virtual controller
+
+Check `"controller":true` in `status`. Commands attach a virtual Pro Controller on first use (`hiddbg` HDLS) and keep it attached across subsequent calls until `detach` (or reboot), automatically releasing to neutral at the end of every sequence so buttons cannot stick. Up to 32 steps and 25 seconds total per call.
+
+```sh
+target/release/nx-connect input right right
+target/release/nx-connect input lstick:32767,0@120
+target/release/nx-connect input home@1100
+target/release/nx-connect input b@100,400 left left left
+target/release/nx-connect detach
+```
+
+CLI step syntax: button names (`a`, `b`, `x`, `y`, `l`, `r`, `zl`, `zr`, `ls`/`lstick`, `rs`/`rstick`, `plus`, `minus`, `up`, `down`, `left`, `right`, `home`, `capture`) or sticks (`lstick:X,Y`, `rstick:X,Y` in `-32767..32767`), joined with `+` for combos, optional `@HOLD[,WAIT]` in ms (default `100,150`), or `wait@MS`. MCP `controller_input` takes `{"steps":[{"buttons":[...],"left_stick":[x,y],"right_stick":[x,y],"hold_ms":100,"wait_ms":150}]}` and `controller_detach` detaches the virtual controller.
+
+## Background game installation
+
+Check `"install":true` in `status`. Stream-installs NSP, NSZ, XCI, and XCZ packages over USB directly into Switch content storage (default SD card, or `--nand` for user NAND) using double-buffered 256 KiB DMA streaming and SHA-256 verification on every NCA. No `prod.keys` are required on the host or Switch: the host parses PFS0/HFS0 containers and decompresses/re-encrypts solid and `NCZBLOCK` NSZ/XCZ streams on the fly, while the Switch installs NCAs via `ncm`, imports `.tik`/`.cert` via `es`, mounts `.cnmt.nca` via Horizon OS `fsOpenFileSystemWithId`, and registers titles via `ncm` + `ns:am2`. Already-installed NCAs with matching sizes are skipped, and interrupted streams clean up placeholders automatically.
+
+```sh
+target/release/nx-connect titles
+target/release/nx-connect install ./game.nsz
+target/release/nx-connect install --nand ./update.nsp
+```
+
+MCP exposes `title_list` and `game_install` (`{"local":"game.nsz","storage":"sd","confirm":true}` relative to `NX_FILES`).
 
 ## Build on Linux
 
@@ -81,6 +111,10 @@ File management passed a physical CLI and MCP test on the V2. The test listed 22
 The streaming build (NXFILE03, transfer version 2) passed byte comparisons and SHA-256 checks on the V2. The release CLI uploaded the same 4,194,344 bytes at 6.99 MiB/s. Three downloads of the original file had a median of 29.80 MiB/s, up from 14.3 MiB/s in the previous release build. One 16 MiB MCP run reached 15.46 MiB/s up and 37.15 MiB/s down. Empty, 512-byte and 256 KiB files also passed, as did overwrite protection. These are short runs, not sustained rates.
 
 Phase 2.5 passed end-to-end hardware verification on the V2 in flight mode: `update` backed up the previous module locally and on SD, atomically replaced `exefs.nsp`, and verified readback; `reboot --yes` booted **Atmosphere PKG3 emuMMC** and reconnected in 21 seconds running the new build ID; `screenshot` (using `ViLayerStack_Default`, since `ViLayerStack_Screenshot` returned solid-black frames on HOME) captured the boot logo, lock screen, and HOME menu; `unlock --yes` unlocked the lock screen to HOME; and MCP `device_build`, `screenshot`, `confirm=true` guards, and unchanged `device_update` all passed. Note that the Switch lock screen auto-sleeps after ~12–13 seconds, so capture and unlock must run promptly once the lock screen appears.
+
+General controller emulation (`"controller":true`, build `cf0b48f6…`) was deployed via USB self-update and verified on the V2 in flight mode: CLI multi-step D-pad (`right right`), left analog stick (`lstick:32767,0@120`), timed `home@1100` hold (opening Quick Settings), and MCP `controller_input` (`B` + `LEFT` ×3) + `controller_detach` all matched visual screenshot verification and cleanly restored the handheld icon.
+
+Background game installation (`"install":true`, build `58aef992…`) was deployed via zero-touch USB self-update, reboot, and autonomous lock-screen unlock to HOME on the V2 in flight mode. Live CLI `titles` and MCP `title_list` verified `ns:am2` access (listing 7 installed titles) and MCP `game_install` `confirm=true` enforcement; unit tests verified NSP/XCI parsing and solid + `NCZBLOCK` NSZ Zstd/AES-128-CTR decompression. End-to-end live package install awaits a user-supplied test NSP/NSZ/XCI.
 
 The module starts at boot and may contend with other USB services. Have a way to access the SD card independently before testing.
 

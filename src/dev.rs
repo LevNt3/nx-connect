@@ -1,4 +1,5 @@
 use crate::{HostResult, files::Transfer};
+use rmcp::schemars;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -15,11 +16,20 @@ const SCREEN: u8 = 13;
 const UNLOCK: u8 = 14;
 const REBOOT: u8 = 15;
 const INSTALL: u8 = 16;
+const INPUT: u8 = 17;
 
 fn open() -> HostResult<Transfer> {
     let tx = Transfer::open(true)?;
     if tx.usb.status()?["development"] != true {
         return Err("install Phase 2.5 on the V2 first".into());
+    }
+    Ok(tx)
+}
+
+fn open_controller() -> HostResult<Transfer> {
+    let tx = Transfer::open(true)?;
+    if tx.usb.status()?["controller"] != true {
+        return Err("update NX Connect to a build with controller emulation first".into());
     }
     Ok(tx)
 }
@@ -54,6 +64,165 @@ pub fn screenshot() -> HostResult<Vec<u8>> {
 pub fn unlock() -> HostResult<Value> {
     open()?.control(UNLOCK, 0, &[])?;
     Ok(json!({"presses":4,"home_verified":false}))
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+pub struct InputStep {
+    /// Button names to hold during this step (A, B, X, Y, L, R, ZL, ZR, LS/LSTICK, RS/RSTICK, PLUS, MINUS, UP, DOWN, LEFT, RIGHT, HOME, CAPTURE).
+    #[serde(default)]
+    pub buttons: Vec<String>,
+    /// Left analog stick [x, y] in [-32767, 32767].
+    #[serde(default)]
+    pub left_stick: [i16; 2],
+    /// Right analog stick [x, y] in [-32767, 32767].
+    #[serde(default)]
+    pub right_stick: [i16; 2],
+    /// Hold duration in ms (0..=10000). Defaults to 100, or 0 for pure waits.
+    pub hold_ms: Option<u16>,
+    /// Neutral release wait after this step in ms (0..=10000). Defaults to 150. Set 0 on non-final steps for continuous motion.
+    pub wait_ms: Option<u16>,
+}
+
+fn button_bit(name: &str) -> HostResult<u32> {
+    let bit = match name.trim().to_ascii_uppercase().as_str() {
+        "A" => 0,
+        "B" => 1,
+        "X" => 2,
+        "Y" => 3,
+        "LS" | "LSTICK" | "STICKL" | "L3" => 4,
+        "RS" | "RSTICK" | "STICKR" | "R3" => 5,
+        "L" => 6,
+        "R" => 7,
+        "ZL" => 8,
+        "ZR" => 9,
+        "PLUS" | "+" => 10,
+        "MINUS" | "-" => 11,
+        "LEFT" | "DLEFT" => 12,
+        "UP" | "DUP" => 13,
+        "RIGHT" | "DRIGHT" => 14,
+        "DOWN" | "DDOWN" => 15,
+        "HOME" => 18,
+        "CAPTURE" | "CAP" => 19,
+        other => return Err(format!("unknown button {other:?}").into()),
+    };
+    Ok(1u32 << bit)
+}
+
+fn parse_stick(spec: &str) -> HostResult<[i16; 2]> {
+    let (x, y) = spec
+        .split_once(',')
+        .ok_or_else(|| format!("expected x,y stick coords, got {spec:?}"))?;
+    let x: i16 = x.parse()?;
+    let y: i16 = y.parse()?;
+    if x == i16::MIN || y == i16::MIN {
+        return Err("stick coordinates must be in [-32767, 32767]".into());
+    }
+    Ok([x, y])
+}
+
+pub fn parse_step_spec(spec: &str) -> HostResult<InputStep> {
+    let (body, timing) = match spec.split_once('@') {
+        Some((b, t)) => (b, Some(t)),
+        None => (spec, None),
+    };
+    let (mut hold_ms, mut wait_ms) = (None, None);
+    if let Some(t) = timing {
+        if let Some((h, w)) = t.split_once(',') {
+            hold_ms = Some(h.parse()?);
+            wait_ms = Some(w.parse()?);
+        } else {
+            hold_ms = Some(t.parse()?);
+        }
+    }
+    let lower = body.to_ascii_lowercase();
+    if lower == "wait" || lower == "sleep" {
+        let ms = hold_ms.ok_or("wait step requires @<ms>, e.g. wait@500")?;
+        return Ok(InputStep {
+            buttons: vec![],
+            left_stick: [0, 0],
+            right_stick: [0, 0],
+            hold_ms: Some(0),
+            wait_ms: Some(ms),
+        });
+    }
+    let (mut buttons, mut left_stick, mut right_stick) = (Vec::new(), [0, 0], [0, 0]);
+    for part in body.split('+') {
+        if let Some(coords) = part
+            .strip_prefix("lstick:")
+            .or_else(|| part.strip_prefix("ls:"))
+            .or_else(|| part.strip_prefix("LSTICK:"))
+        {
+            left_stick = parse_stick(coords)?;
+        } else if let Some(coords) = part
+            .strip_prefix("rstick:")
+            .or_else(|| part.strip_prefix("rs:"))
+            .or_else(|| part.strip_prefix("RSTICK:"))
+        {
+            right_stick = parse_stick(coords)?;
+        } else {
+            let _ = button_bit(part)?;
+            buttons.push(part.to_string());
+        }
+    }
+    Ok(InputStep {
+        buttons,
+        left_stick,
+        right_stick,
+        hold_ms,
+        wait_ms,
+    })
+}
+
+fn encode_steps(steps: &[InputStep]) -> HostResult<(Vec<u8>, u32)> {
+    if steps.is_empty() || steps.len() > 32 {
+        return Err("provide between 1 and 32 input steps".into());
+    }
+    let mut buf = Vec::with_capacity(steps.len() * 16);
+    let mut total_ms = 0u32;
+    for step in steps {
+        let mut mask = 0u32;
+        for b in &step.buttons {
+            mask |= button_bit(b)?;
+        }
+        for v in step.left_stick.into_iter().chain(step.right_stick) {
+            if v == i16::MIN {
+                return Err("stick coordinates must be in [-32767, 32767]".into());
+            }
+        }
+        let pure_wait = mask == 0
+            && step.left_stick == [0, 0]
+            && step.right_stick == [0, 0]
+            && step.hold_ms.is_none()
+            && step.wait_ms.is_some();
+        let hold_ms = step.hold_ms.unwrap_or(if pure_wait { 0 } else { 100 });
+        let wait_ms = step.wait_ms.unwrap_or(150);
+        if hold_ms > 10_000 || wait_ms > 10_000 {
+            return Err("hold_ms and wait_ms must be <= 10000".into());
+        }
+        total_ms = total_ms.saturating_add(u32::from(hold_ms) + u32::from(wait_ms));
+        if total_ms > 25_000 {
+            return Err("total sequence duration must be <= 25000 ms".into());
+        }
+        buf.extend_from_slice(&mask.to_le_bytes());
+        buf.extend_from_slice(&step.left_stick[0].to_le_bytes());
+        buf.extend_from_slice(&step.left_stick[1].to_le_bytes());
+        buf.extend_from_slice(&step.right_stick[0].to_le_bytes());
+        buf.extend_from_slice(&step.right_stick[1].to_le_bytes());
+        buf.extend_from_slice(&hold_ms.to_le_bytes());
+        buf.extend_from_slice(&wait_ms.to_le_bytes());
+    }
+    Ok((buf, total_ms))
+}
+
+pub fn input(steps: &[InputStep]) -> HostResult<Value> {
+    let (payload, total_ms) = encode_steps(steps)?;
+    open_controller()?.control(INPUT, 0, &payload)?;
+    Ok(json!({"ok":true,"steps":steps.len(),"duration_ms":total_ms}))
+}
+
+pub fn detach() -> HostResult<Value> {
+    open_controller()?.control(INPUT, 0, &[])?;
+    Ok(json!({"ok":true,"detached":true}))
 }
 
 // Only accept the two-file layout generated by switch/Makefile.
@@ -186,5 +355,30 @@ mod tests {
         p[496] ^= 1;
         assert!(package_id(&p).is_err());
         assert!(package_id(&p[..48]).is_err());
+    }
+
+    #[test]
+    fn encodes_controller_steps_and_limits() {
+        let s1 = parse_step_spec("l+a+lstick:32767,-100@250,50").unwrap();
+        let s2 = parse_step_spec("wait@400").unwrap();
+        let (bytes, total) = encode_steps(&[s1, s2]).unwrap();
+        assert_eq!(bytes.len(), 32);
+        assert_eq!(total, 700);
+        assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), (1 << 6) | 1);
+        assert_eq!(i16::from_le_bytes(bytes[4..6].try_into().unwrap()), 32767);
+        assert_eq!(i16::from_le_bytes(bytes[6..8].try_into().unwrap()), -100);
+        assert_eq!(u16::from_le_bytes(bytes[12..14].try_into().unwrap()), 250);
+        assert_eq!(u16::from_le_bytes(bytes[14..16].try_into().unwrap()), 50);
+        assert_eq!(u16::from_le_bytes(bytes[28..30].try_into().unwrap()), 0);
+        assert_eq!(u16::from_le_bytes(bytes[30..32].try_into().unwrap()), 400);
+
+        assert!(parse_step_spec("bogus").is_err());
+        assert!(parse_step_spec("lstick:-32768,0").is_err());
+        assert!(encode_steps(&[]).is_err());
+        let long = vec![
+            parse_step_spec("a@10000,10000").unwrap(),
+            parse_step_spec("a@10000,0").unwrap(),
+        ];
+        assert!(encode_steps(&long).is_err());
     }
 }

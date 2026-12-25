@@ -32,39 +32,110 @@ static Result idle(void) {
     return rc == 0x20f ? 0 : R_SUCCEEDED(rc) ? BUSY : rc;
 }
 
-static Result tap_four(void) {
-    static u8 work[4096] __attribute__((aligned(4096)));
-    HiddbgHdlsSessionId session;
-    HiddbgHdlsHandle pad;
+static u8 hdls_work[4096] __attribute__((aligned(4096)));
+static bool pad_ready;
+static HiddbgHdlsSessionId pad_session;
+static HiddbgHdlsHandle pad_handle;
+
+static void pad_detach(void) {
+    if (!pad_ready) return;
+    hiddbgDetachHdlsVirtualDevice(pad_handle);
+    hiddbgReleaseHdlsWorkBuffer(pad_session);
+    hiddbgExit();
+    pad_ready = false;
+}
+
+static Result pad_attach(void) {
+    if (pad_ready) {
+        bool attached = false;
+        if (R_SUCCEEDED(hiddbgIsHdlsVirtualDeviceAttached(pad_session, pad_handle, &attached)) && attached)
+            return 0;
+        pad_detach();
+    }
     HiddbgHdlsDeviceInfo info = {
         .deviceType = HidDeviceType_FullKey3,
         .npadInterfaceType = HidNpadInterfaceType_Bluetooth,
         .singleColorBody = 0xff333333, .singleColorButtons = 0xffcccccc
     };
     TRY(hiddbgInitialize());
-    Result rc = hiddbgAttachHdlsWorkBuffer(&session, work, sizeof work);
+    Result rc = hiddbgAttachHdlsWorkBuffer(&pad_session, hdls_work, sizeof hdls_work);
     if (R_SUCCEEDED(rc)) {
-        rc = hiddbgAttachHdlsVirtualDevice(&pad, &info);
+        rc = hiddbgAttachHdlsVirtualDevice(&pad_handle, &info);
         if (R_SUCCEEDED(rc)) {
             HiddbgHdlsState state = {.battery_level = 4};
-            rc = hiddbgSetHdlsState(pad, &state);
-            svcSleepThread(450000000);
-            for (int i = 0; i < 4 && R_SUCCEEDED(rc); ++i) {
-                state.buttons = HidNpadButton_A;
-                rc = hiddbgSetHdlsState(pad, &state);
-                svcSleepThread(100000000);
-                state.buttons = 0;
-                Result released = hiddbgSetHdlsState(pad, &state);
-                if (R_SUCCEEDED(rc)) rc = released;
-                svcSleepThread(i == 0 ? 650000000 : 200000000);
+            rc = hiddbgSetHdlsState(pad_handle, &state);
+            if (R_SUCCEEDED(rc)) {
+                svcSleepThread(450000000);
+                pad_ready = true;
+                return 0;
             }
-            Result detached = hiddbgDetachHdlsVirtualDevice(pad);
-            if (R_SUCCEEDED(rc)) rc = detached;
+            hiddbgDetachHdlsVirtualDevice(pad_handle);
         }
-        Result released = hiddbgReleaseHdlsWorkBuffer(session);
-        if (R_SUCCEEDED(rc)) rc = released;
+        hiddbgReleaseHdlsWorkBuffer(pad_session);
     }
     hiddbgExit();
+    return rc;
+}
+
+static Result pad_step(u32 buttons, s16 lx, s16 ly, s16 rx, s16 ry, u16 hold_ms, u16 wait_ms, bool release_after) {
+    HiddbgHdlsState state = {
+        .battery_level = 4, .buttons = buttons,
+        .analog_stick_l = {lx, ly}, .analog_stick_r = {rx, ry}
+    };
+    if (hold_ms) {
+        TRY(hiddbgSetHdlsState(pad_handle, &state));
+        svcSleepThread((u64)hold_ms * 1000000ULL);
+    }
+    if (release_after || wait_ms) {
+        HiddbgHdlsState neutral = {.battery_level = 4};
+        TRY(hiddbgSetHdlsState(pad_handle, &neutral));
+        if (wait_ms) svcSleepThread((u64)wait_ms * 1000000ULL);
+    }
+    return 0;
+}
+
+static Result pad_input(const u8 *data, u32 len) {
+    if (!len) {
+        pad_detach();
+        return 0;
+    }
+    if (len % 16 || len > 32 * 16) return BAD_IMAGE;
+    u32 count = len / 16, total = 0;
+    for (u32 i = 0; i < count; ++i) {
+        u32 buttons;
+        s16 s[4];
+        u16 hold_ms, wait_ms;
+        memcpy(&buttons, data + i * 16, 4);
+        memcpy(s, data + i * 16 + 4, 8);
+        memcpy(&hold_ms, data + i * 16 + 12, 2);
+        memcpy(&wait_ms, data + i * 16 + 14, 2);
+        if ((buttons & ~0x000cffffu) || hold_ms > 10000 || wait_ms > 10000) return BAD_IMAGE;
+        for (int j = 0; j < 4; ++j) if (s[j] == -32768) return BAD_IMAGE;
+        total += (u32)hold_ms + wait_ms;
+        if (total > 25000) return BAD_IMAGE;
+    }
+    TRY(pad_attach());
+    Result rc = 0;
+    for (u32 i = 0; i < count && R_SUCCEEDED(rc); ++i) {
+        u32 buttons;
+        s16 s[4];
+        u16 hold_ms, wait_ms;
+        memcpy(&buttons, data + i * 16, 4);
+        memcpy(s, data + i * 16 + 4, 8);
+        memcpy(&hold_ms, data + i * 16 + 12, 2);
+        memcpy(&wait_ms, data + i * 16 + 14, 2);
+        rc = pad_step(buttons, s[0], s[1], s[2], s[3], hold_ms, wait_ms, i + 1 == count);
+    }
+    if (R_FAILED(rc)) pad_detach();
+    return rc;
+}
+
+static Result tap_four(void) {
+    TRY(pad_attach());
+    Result rc = 0;
+    for (int i = 0; i < 4 && R_SUCCEEDED(rc); ++i)
+        rc = pad_step(HidNpadButton_A, 0, 0, 0, 0, 100, i == 0 ? 650 : 200, true);
+    pad_detach();
     return rc;
 }
 
@@ -107,6 +178,7 @@ static Result restart(I2cSession *s) {
 }
 
 static Result reboot(void) {
+    pad_detach();
     TRY(spsmInitialize());
     Result rc = i2cInitialize();
     if (R_SUCCEEDED(rc)) {
@@ -181,6 +253,7 @@ static Result install(FsFileSystem *sd, const u8 *hashes) {
 
 Result dev_request(FsFileSystem *sd, u8 *p, u32 len, u32 *out) {
     const u8 op = p[28];
+    if (op == INPUT) return pad_input(p + 32, len);
     if (len != (op == INSTALL ? 64 : 0)) return BAD_IMAGE;
     if (op == BUILD_ID) {
         // The linker places the SHA-1 build ID 16 bytes into the GNU note.

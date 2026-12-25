@@ -1,5 +1,6 @@
 mod dev;
 mod files;
+mod install;
 use files::Action;
 use rmcp::{
     ServerHandler, ServiceExt, handler::server::wrapper::Parameters, schemars, tool, tool_handler,
@@ -30,7 +31,8 @@ fn decode(request: &[u8; 16], reply: &[u8]) -> HostResult<Value> {
         "product_model_id":reply[16],
         "firmware":format!("{}.{}.{}",reply[17],reply[18],reply[19]),
         "battery_percent":battery, "file_transfer":reply[21]>=1,
-        "transfer_version":reply[21], "file_management":reply[22]==1,"development":reply[23]==1
+        "transfer_version":reply[21], "file_management":reply[22]==1,
+        "development":reply[23]>=1, "controller":reply[23]>=2, "install":reply[23]>=3
     }))
 }
 
@@ -190,6 +192,22 @@ struct Confirm {
     confirm: bool,
 }
 
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct ControllerArgs {
+    /// Ordered sequence of 1..=32 virtual Pro Controller input steps (total duration <= 25s).
+    steps: Vec<dev::InputStep>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct InstallArgs {
+    /// NSP, NSZ, XCI, or XCZ file relative to NX_FILES (defaults to ./nx-files).
+    local: String,
+    /// Target Switch storage: "sd" (default) or "nand".
+    storage: Option<String>,
+    /// Must be true to install a title onto the Switch.
+    confirm: bool,
+}
+
 async fn dev_job(job: fn() -> HostResult<Value>) -> Result<String, String> {
     tokio::task::spawn_blocking(job)
         .await
@@ -257,6 +275,57 @@ impl Server {
         dev_job(dev::unlock).await
     }
 
+    #[tool(
+        description = "Send 1..=32 virtual Pro Controller input steps (buttons, sticks, holds, waits; max 25s total). Keeps the virtual controller attached until controller_detach."
+    )]
+    async fn controller_input(
+        &self,
+        Parameters(args): Parameters<ControllerArgs>,
+    ) -> Result<String, String> {
+        tokio::task::spawn_blocking(move || dev::input(&args.steps))
+            .await
+            .map_err(|e| e.to_string())?
+            .map(|v| v.to_string())
+            .map_err(|e| e.to_string())
+    }
+
+    #[tool(description = "Detach the virtual Pro Controller if attached.")]
+    async fn controller_detach(&self) -> Result<String, String> {
+        dev_job(dev::detach).await
+    }
+
+    #[tool(
+        description = "Stream-install an NSP, NSZ, XCI, or XCZ title from NX_FILES onto Switch SD (default) or NAND with SHA-256 verification and host-side NSZ decompression. Requires confirm=true."
+    )]
+    async fn game_install(&self, Parameters(args): Parameters<InstallArgs>) -> Result<String, String> {
+        if !args.confirm {
+            return Err("install requires confirm=true".into());
+        }
+        tokio::task::spawn_blocking(move || -> HostResult<Value> {
+            let root = std::env::var_os("NX_FILES").unwrap_or_else(|| "nx-files".into());
+            let root = std::fs::canonicalize(root)?;
+            let path = root.join(&args.local);
+            let checked = path.canonicalize()?;
+            if !checked.starts_with(root) || std::path::Path::new(&args.local).is_absolute() {
+                return Err("outside NX_FILES".into());
+            }
+            let storage = match args.storage.as_deref() {
+                Some(s) => install::Storage::parse(s)?,
+                None => install::Storage::Sd,
+            };
+            install::install_title(&checked, storage)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map(|v| v.to_string())
+        .map_err(|e| e.to_string())
+    }
+
+    #[tool(description = "List installed application title IDs reported by Switch NS.")]
+    async fn title_list(&self) -> Result<String, String> {
+        dev_job(install::list_titles).await
+    }
+
     #[tool(description = "List an SD directory by absolute path. Use / for root.")]
     async fn file_list(&self, Parameters(args): Parameters<SdPath>) -> Result<String, String> {
         manage_tool(Action::List, args.path, None).await
@@ -317,6 +386,26 @@ async fn main() -> HostResult<()> {
             std::io::Write::write_all(&mut std::fs::File::create_new(path)?, &data)?;
         }
         [cmd, yes] if cmd == "unlock" && yes == "--yes" => println!("{}", dev::unlock()?),
+        [cmd, rest @ ..] if cmd == "input" && !rest.is_empty() => {
+            let steps: Vec<_> = rest
+                .iter()
+                .map(|s| dev::parse_step_spec(s))
+                .collect::<HostResult<_>>()?;
+            println!("{}", dev::input(&steps)?);
+        }
+        [cmd] if cmd == "detach" => println!("{}", dev::detach()?),
+        [cmd, path] if cmd == "install" => {
+            println!("{}", install::install_title(path.as_ref(), install::Storage::Sd)?)
+        }
+        [cmd, flag, path] if cmd == "install" && matches!(flag.as_str(), "--sd" | "--nand") => {
+            let storage = if flag == "--nand" {
+                install::Storage::Nand
+            } else {
+                install::Storage::Sd
+            };
+            println!("{}", install::install_title(path.as_ref(), storage)?)
+        }
+        [cmd] if cmd == "titles" => println!("{}", install::list_titles()?),
         [cmd, yes] if cmd == "reboot" && yes == "--yes" => println!("{}", dev::reboot()?),
         [cmd, path] if cmd == "update" => println!("{}", dev::update(path.as_ref())?),
 
@@ -352,7 +441,7 @@ async fn main() -> HostResult<()> {
         }
         _ => {
             return Err(
-                "usage: nx-connect status | watch | mcp | push LOCAL /SD | pull /SD LOCAL | ls [/SD] | mkdir /SD | mv /FROM /TO | rm --yes /SD | build-id | update EXEFS.NSP | reboot --yes | screenshot NEW.jpg | unlock --yes".into(),
+                "usage: nx-connect status | watch | mcp | push LOCAL /SD | pull /SD LOCAL | ls [/SD] | mkdir /SD | mv /FROM /TO | rm --yes /SD | build-id | update EXEFS.NSP | reboot --yes | screenshot NEW.jpg | unlock --yes | input STEP... | detach | install [--sd|--nand] FILE | titles".into(),
             );
         }
     }
@@ -374,10 +463,15 @@ mod tests {
         assert_eq!(s["file_transfer"], false);
         assert_eq!(s["transfer_version"], 0);
         reply[21] = 2;
+        reply[23] = 3;
         let s2 = decode(req, &reply).unwrap();
         assert_eq!(s2["file_transfer"], true);
         assert_eq!(s2["transfer_version"], 2);
+        assert_eq!(s2["development"], true);
+        assert_eq!(s2["controller"], true);
+        assert_eq!(s2["install"], true);
         reply[21] = 0;
+        reply[23] = 0;
         assert!(decode(req, &reply[..23]).is_err());
         reply[20] = 101;
         assert!(decode(req, &reply).is_err());

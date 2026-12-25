@@ -17,8 +17,8 @@
   "pool_partition": 2,
   "is_64_bit": true,
   "address_space_type": 1,
-  "filesystem_access": {"permissions": "0x200000"},
-  "service_access": ["set:sys", "psm", "usb:ds", "fsp-srv", "caps:sc", "hid:dbg", "pm:dmnt", "i2c", "spsm"],
+  "filesystem_access": {"permissions": "0xffffffffffffffff"},
+  "service_access": ["set:sys", "psm", "usb:ds", "fsp-srv", "caps:sc", "hid:dbg", "pm:dmnt", "i2c", "spsm", "ncm", "ns:am2", "es"],
   "service_host": [],
   "kernel_capabilities": [
     {"type": "kernel_flags", "value": {

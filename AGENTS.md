@@ -1,6 +1,6 @@
 # NX Connect
 
-Phase 1 passed USB status and reconnection on Atmosphère. Phase 2 covers verified USB transfers and SD file management. Phase 2.5 passed hardware verification on Atmosphere PKG3 emuMMC (self-update, one-time reboot, build-ID match, `ViLayerStack_Default` screenshots, and 4× A unlock to HOME).
+Phase 1 passed USB status and reconnection on Atmosphère. Phase 2 covers verified USB transfers, SD file management, general virtual Pro Controller emulation (all verified on hardware), and background streamed NSP/NSZ/XCI/XCZ installation (deployed on hardware with `ns:am2` title listing verified; live package install awaits a test title). Phase 2.5 passed hardware verification on Atmosphere PKG3 emuMMC (self-update, one-time reboot, build-ID match, `ViLayerStack_Default` screenshots, and 4× A unlock to HOME).
 
 ## Phase 2.5 hardware tests
 

@@ -12,7 +12,16 @@ sha2 = "0.11"
 base64 = "0.23"
 tempfile = "3"
 serde = { version = "1", features = ["derive"] }
+ruzstd = "0.8"
+aes = "0.8"
+ctr = "0.9"
 
-# Keep SHA-256 fast even in debug runs.
+# Keep SHA-256 and NSZ decompression/crypto fast even in debug runs.
 [profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.ruzstd]
+opt-level = 3
+[profile.dev.package.aes]
+opt-level = 3
+[profile.dev.package.ctr]
 opt-level = 3

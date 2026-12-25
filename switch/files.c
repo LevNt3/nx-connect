@@ -1,5 +1,6 @@
 #include "dev.h"
 #include "files.h"
+#include "install.h"
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
@@ -268,14 +269,19 @@ static Result process(u8 *p, u32 *out) {
     memcpy(&size, p + 16, 8);
     memcpy(&len, p + 24, 4);
     u8 op = p[28];
-    if (op >= BUILD_ID && op <= INSTALL) {
+    if (op >= INST_NCA && op <= INST_LIST) {
         if (tx.opened || tx.listing) return BUSY;
+        return install_request(p, len, out);
+    }
+    if (op >= BUILD_ID && op <= INPUT) {
+        if (tx.opened || tx.listing || install_active()) return BUSY;
         if (op == INSTALL || op == REBOOT) {
             Result rc = mount_sd();
             if (R_FAILED(rc)) return rc;
         }
         return dev_request(&tx.sd, p, len, out);
     }
+    if (install_active()) return BUSY;
     if (op >= LIST && op <= REMOVE) return manage(op, id, size, p, len, out);
     if (op == PUT || op == GET) {
         Result rc = begin(op, id, size, p + 32, len);
@@ -307,19 +313,22 @@ void file_handle(size_t n) {
     u32 len, out = 0;
     memcpy(&len, p + 24, 4);
     u8 op = p[28];
+    u32 max_len = op == MOVE ? 2 * FS_MAX_PATH : (op == INST_TICKET ? CONTROL_SIZE - 64 : FS_MAX_PATH);
     // One trailing byte forces a short USB packet on exact 64-byte boundaries.
-    Result rc = len <= (op == MOVE ? 2 * FS_MAX_PATH : FS_MAX_PATH) && n == 32 + len + ((32 + len) % 64 == 0)
+    Result rc = len <= max_len && n == 32 + len + ((32 + len) % 64 == 0)
                 ? process(p, &out) : INVALID;
-    if (R_FAILED(rc) || op == FINISH || op == ABORT || op >= MKDIR) reset();
+    if (R_FAILED(rc) || op == FINISH || op == ABORT || (op >= MKDIR && op < INST_NCA)) reset();
     memcpy(p + 16, &rc, 4);
     memcpy(p + 20, &out, 4);
     size_t reply_len = 24 + out;
     if (reply_len % 64 == 0) p[reply_len++] = 0;
     if (usbCommsWrite(p, reply_len) != reply_len) {
         reset();
+        install_reset();
         return;
     }
     if (R_SUCCEEDED(rc) && op == SCREEN) send_screen();
+    if (R_SUCCEEDED(rc) && op == INST_NCA && install_active()) install_stream_nca();
     if (R_SUCCEEDED(rc) && tx.opened && tx.size > 0) {
         if (op == PUT) stream_upload();
         else if (op == GET) stream_download();
