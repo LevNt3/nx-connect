@@ -1,0 +1,327 @@
+#include "dev.h"
+#include "files.h"
+#include <stdio.h>
+#include <string.h>
+#include <strings.h>
+
+enum { PUT = 1, GET, FINISH = 5, ABORT = 6, LIST, NEXT, MKDIR, MOVE, REMOVE };
+enum { INVALID = 0xff000001, EXISTS, MISMATCH, NO_SPACE, PROTECTED };
+
+u8 io_buf[2][STREAM_CHUNK] __attribute__((aligned(4096)));
+
+static struct {
+    FsFileSystem sd;
+    FsFile file;
+    FsDir dir;
+    bool listing;
+    bool mounted, opened, upload, staged;
+    char path[FS_MAX_PATH], temp[FS_MAX_PATH];
+    u64 id, size, offset;
+    Result io_rc;
+    Sha256Context sha;
+} tx;
+
+static void reset(void) {
+    if (tx.listing) fsDirClose(&tx.dir);
+    if (tx.opened) fsFileClose(&tx.file);
+    if (tx.staged) fsFsDeleteFile(&tx.sd, tx.temp);
+    if (tx.mounted) fsFsClose(&tx.sd);
+    memset(&tx, 0, sizeof tx);
+}
+
+static bool valid_path(const u8 *p, u32 len) {
+    if (len < 2 || len >= FS_MAX_PATH || p[0] != '/') return false;
+    for (u32 i = 1; i < len; ++i) {
+        if (p[i] < 32 || strchr("\\:*?\"<>|", p[i])) return false;
+        if (p[i] == '/' && p[i-1] == '/') return false;
+        if ((i+1 == len || p[i+1] == '/') && (p[i] == '.' || p[i] == ' ')) return false;
+    }
+    return p[len-1] != '/';
+}
+
+static Result mount_sd(void) {
+    static bool ready;
+    if (!ready) {
+        Result rc = fsInitialize();
+        if (R_FAILED(rc)) return rc;
+        ready = true;
+    }
+    Result rc = fsOpenSdCardFileSystem(&tx.sd);
+    if (R_FAILED(rc)) return rc;
+    tx.mounted = true;
+    return 0;
+}
+
+static bool protected_path(const char *path) {
+    static const char *roots[] = {
+        "/atmosphere", "/bootloader", "/emuMMC", "/Nintendo",
+        "/switchroot", "/EFI", "/payload.bin", "/hbmenu.nro"
+    };
+    for (size_t i = 0; i < sizeof roots / sizeof *roots; ++i) {
+        size_t n = strlen(roots[i]);
+        if (!strncasecmp(path, roots[i], n) && (!path[n] || path[n] == '/')) return true;
+    }
+    return false;
+}
+
+// Five maximum-length names plus type, size and terminator fit in a control reply.
+static Result list_page(u8 *body, u32 *out) {
+    FsDirectoryEntry entries[5];
+    s64 count = 0;
+    Result rc = fsDirRead(&tx.dir, &count, 5, entries);
+    if (R_FAILED(rc)) return rc;
+    for (s64 i = 0; i < count; i++) {
+        FsDirectoryEntry *e = &entries[i];
+        size_t len = strnlen(e->name, FS_MAX_PATH);
+        if (!len || len == FS_MAX_PATH) return INVALID;
+        body[(*out)++] = e->type;
+        memcpy(body + *out, &e->file_size, 8);
+        *out += 8;
+        memcpy(body + *out, e->name, len + 1);
+        *out += len + 1;
+    }
+    if (!count) reset();
+    return 0;
+}
+
+static Result manage(u8 op, u64 id, u64 split, u8 *p, u32 len, u32 *out) {
+    if (op == NEXT) {
+        if (!tx.listing || id != tx.id || len) return INVALID;
+        return list_page(p + 24, out);
+    }
+    const u8 *path = p + 32;
+    if (op == MOVE) {
+        if (split >= len || !valid_path(path + split, len - split)) return INVALID;
+    } else if (split) return INVALID;
+    u32 first = op == MOVE ? split : len;
+    if (!(op == LIST && first == 1 && path[0] == '/') && !valid_path(path, first))
+        return INVALID;
+
+    reset();
+    memcpy(tx.path, path, first);
+    if (op == MOVE) memcpy(tx.temp, path + first, len - first);
+    if (op != LIST && (protected_path(tx.path) || protected_path(tx.temp))) return PROTECTED;
+    Result rc = mount_sd();
+    if (R_FAILED(rc)) return rc;
+    if (op == LIST) {
+        rc = fsFsOpenDirectory(&tx.sd, tx.path, FsDirOpenMode_ReadDirs | FsDirOpenMode_ReadFiles, &tx.dir);
+        if (R_FAILED(rc)) return rc;
+        tx.listing = true;
+        tx.id = id;
+        return list_page(p + 24, out);
+    }
+    if (op == MKDIR) return fsFsCreateDirectory(&tx.sd, tx.path);
+    FsDirEntryType type;
+    rc = fsFsGetEntryType(&tx.sd, tx.path, &type);
+    if (R_FAILED(rc)) return rc;
+    bool dir = type == FsDirEntryType_Dir;
+    if (op == REMOVE)
+        return dir ? fsFsDeleteDirectory(&tx.sd, tx.path) : fsFsDeleteFile(&tx.sd, tx.path);
+    if (R_SUCCEEDED(fsFsGetEntryType(&tx.sd, tx.temp, &type))) return EXISTS;
+    return dir ? fsFsRenameDirectory(&tx.sd, tx.path, tx.temp)
+               : fsFsRenameFile(&tx.sd, tx.path, tx.temp);
+}
+
+static Result begin(u8 op, u64 id, u64 size, const u8 *path, u32 len) {
+    if (!valid_path(path, len) || size > UINT32_MAX) return INVALID;
+    reset();
+    tx.id = id;
+    tx.upload = op == PUT;
+    memcpy(tx.path, path, len);
+    sha256ContextCreate(&tx.sha);
+    Result rc = mount_sd();
+    if (R_FAILED(rc)) return rc;
+    if (tx.upload) {
+        FsDirEntryType type;
+        if (R_SUCCEEDED(fsFsGetEntryType(&tx.sd, tx.path, &type))) return EXISTS;
+        s64 free_space = 0;
+        if (R_SUCCEEDED(fsFsGetFreeSpace(&tx.sd, "/", &free_space)) && (u64)free_space < size)
+            return NO_SPACE;
+        snprintf(tx.temp, sizeof tx.temp, "/nx-connect-%016llx.part", (unsigned long long)id);
+        // Create at size 0 with Append so FAT32 does not pre-zero the whole file before writing.
+        rc = fsFsCreateFile(&tx.sd, tx.temp, 0, 0);
+        if (R_FAILED(rc)) return rc;
+        tx.staged = true;
+        tx.size = size;
+    }
+    rc = fsFsOpenFile(&tx.sd, tx.upload ? tx.temp : tx.path,
+                      tx.upload ? (FsOpenMode_Write | FsOpenMode_Append) : FsOpenMode_Read,
+                      &tx.file);
+    if (R_FAILED(rc)) return rc;
+    tx.opened = true;
+    if (!tx.upload) {
+        s64 bytes;
+        rc = fsFileGetSize(&tx.file, &bytes);
+        if (R_FAILED(rc)) return rc;
+        tx.size = bytes;
+    }
+    return 0;
+}
+
+static void stream_upload(void) {
+    Event *evt = usbCommsGetReadCompletionEvent(0);
+    if (!evt) {
+        reset();
+        return;
+    }
+    u64 posted = 0, written = 0;
+    u32 urb = 0;
+    u32 cur_want = tx.size > STREAM_CHUNK ? STREAM_CHUNK : (u32)tx.size;
+    if (R_FAILED(usbCommsReadAsync(io_buf[0], cur_want, &urb, 0))) {
+        reset();
+        return;
+    }
+    posted = cur_want;
+    int cur = 0;
+    Result write_rc = 0;
+
+    while (written < tx.size) {
+        Result rc = eventWait(evt, UINT64_MAX);
+        u32 got = 0;
+        if (R_SUCCEEDED(rc)) rc = usbCommsGetReadResult(urb, &got, 0);
+        if (R_FAILED(rc) || got != cur_want) {
+            reset();
+            return;
+        }
+
+        u32 next_want = 0;
+        if (posted < tx.size) {
+            u64 rem = tx.size - posted;
+            next_want = rem > STREAM_CHUNK ? STREAM_CHUNK : (u32)rem;
+            if (R_FAILED(usbCommsReadAsync(io_buf[1 - cur], next_want, &urb, 0))) {
+                reset();
+                return;
+            }
+            posted += next_want;
+        }
+
+        // Overlap SD write and SHA-256 with the next USB DMA receive into io_buf[1 - cur].
+        if (R_SUCCEEDED(write_rc)) {
+            write_rc = fsFileWrite(&tx.file, written, io_buf[cur], got, 0);
+            if (R_SUCCEEDED(write_rc)) sha256ContextUpdate(&tx.sha, io_buf[cur], got);
+        }
+        written += got;
+        tx.offset = written;
+        cur ^= 1;
+        cur_want = next_want;
+    }
+    tx.io_rc = write_rc;
+}
+
+static void stream_download(void) {
+    Event *evt = usbCommsGetWriteCompletionEvent(0);
+    if (!evt) {
+        reset();
+        return;
+    }
+    u64 read_off = 0;
+    int cur = 0;
+    u32 urb = 0, prev_want = 0;
+    bool in_flight = false;
+
+    while (read_off < tx.size) {
+        u64 rem = tx.size - read_off;
+        u32 want = rem > STREAM_CHUNK ? STREAM_CHUNK : (u32)rem;
+        u64 got = 0;
+        // Overlap SD read and SHA-256 into io_buf[cur] with USB DMA sending io_buf[1 - cur].
+        Result io_rc = fsFileRead(&tx.file, read_off, io_buf[cur], want, 0, &got);
+        if (R_SUCCEEDED(io_rc) && got != want) io_rc = MISMATCH;
+        if (R_SUCCEEDED(io_rc)) sha256ContextUpdate(&tx.sha, io_buf[cur], want);
+
+        if (in_flight) {
+            Result rc = eventWait(evt, UINT64_MAX);
+            u32 sent = 0;
+            if (R_SUCCEEDED(rc)) rc = usbCommsGetWriteResult(urb, &sent, 0);
+            if (R_FAILED(rc) || sent != prev_want) {
+                reset();
+                return;
+            }
+            in_flight = false;
+        }
+        if (R_FAILED(io_rc)) {
+            reset();
+            return;
+        }
+        if (R_FAILED(usbCommsWriteAsync(io_buf[cur], want, &urb, 0))) {
+            reset();
+            return;
+        }
+        in_flight = true;
+        prev_want = want;
+        read_off += want;
+        tx.offset = read_off;
+        cur ^= 1;
+    }
+
+    if (in_flight) {
+        Result rc = eventWait(evt, UINT64_MAX);
+        u32 sent = 0;
+        if (R_SUCCEEDED(rc)) rc = usbCommsGetWriteResult(urb, &sent, 0);
+        if (R_FAILED(rc) || sent != prev_want) reset();
+    }
+}
+
+static Result process(u8 *p, u32 *out) {
+    u64 id, size;
+    u32 len;
+    memcpy(&id, p + 8, 8);
+    memcpy(&size, p + 16, 8);
+    memcpy(&len, p + 24, 4);
+    u8 op = p[28];
+    if (op >= BUILD_ID && op <= INSTALL) {
+        if (tx.opened || tx.listing) return BUSY;
+        if (op == INSTALL || op == REBOOT) {
+            Result rc = mount_sd();
+            if (R_FAILED(rc)) return rc;
+        }
+        return dev_request(&tx.sd, p, len, out);
+    }
+    if (op >= LIST && op <= REMOVE) return manage(op, id, size, p, len, out);
+    if (op == PUT || op == GET) {
+        Result rc = begin(op, id, size, p + 32, len);
+        if (R_FAILED(rc)) return rc;
+        memcpy(p + 24, &tx.size, 8);
+        *out = 8;
+        return 0;
+    }
+    if (!tx.opened || id != tx.id) return INVALID;
+    if (op == ABORT) return 0;
+    if (op != FINISH) return INVALID;
+    if (R_FAILED(tx.io_rc)) return tx.io_rc;
+    if (tx.offset != tx.size || len != 32) return INVALID;
+    u8 hash[32];
+    sha256ContextGetHash(&tx.sha, hash);
+    if (memcmp(hash, p + 32, 32)) return MISMATCH;
+    if (!tx.upload) return 0;
+    Result rc = fsFileFlush(&tx.file);
+    if (R_FAILED(rc)) return rc;
+    fsFileClose(&tx.file);
+    tx.opened = false;
+    rc = fsFsRenameFile(&tx.sd, tx.temp, tx.path);
+    if (R_SUCCEEDED(rc)) tx.staged = false;
+    return rc;
+}
+
+void file_handle(size_t n) {
+    u8 *p = io_buf[0];
+    u32 len, out = 0;
+    memcpy(&len, p + 24, 4);
+    u8 op = p[28];
+    // One trailing byte forces a short USB packet on exact 64-byte boundaries.
+    Result rc = len <= (op == MOVE ? 2 * FS_MAX_PATH : FS_MAX_PATH) && n == 32 + len + ((32 + len) % 64 == 0)
+                ? process(p, &out) : INVALID;
+    if (R_FAILED(rc) || op == FINISH || op == ABORT || op >= MKDIR) reset();
+    memcpy(p + 16, &rc, 4);
+    memcpy(p + 20, &out, 4);
+    size_t reply_len = 24 + out;
+    if (reply_len % 64 == 0) p[reply_len++] = 0;
+    if (usbCommsWrite(p, reply_len) != reply_len) {
+        reset();
+        return;
+    }
+    if (R_SUCCEEDED(rc) && op == SCREEN) send_screen();
+    if (R_SUCCEEDED(rc) && tx.opened && tx.size > 0) {
+        if (op == PUT) stream_upload();
+        else if (op == GET) stream_download();
+    }
+}

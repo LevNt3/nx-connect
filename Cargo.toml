@@ -1,0 +1,18 @@
+[package]
+name = "nx-connect"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+rmcp = { version = "3", features = ["transport-io"] }
+rusb = { version = "0.9", features = ["vendored"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "macros"] }
+sha2 = "0.11"
+base64 = "0.23"
+tempfile = "3"
+serde = { version = "1", features = ["derive"] }
+
+# Keep SHA-256 fast even in debug runs.
+[profile.dev.package.sha2]
+opt-level = 3

@@ -1,0 +1,335 @@
+use super::{HostResult, Usb, connect};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::File,
+    io::{Read, Write},
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tempfile::NamedTempFile;
+
+const STREAM_CHUNK: usize = 256 * 1024;
+const CONTROL_SIZE: usize = 4096;
+const TIMEOUT: Duration = Duration::from_secs(30);
+const PUT: u8 = 1;
+const GET: u8 = 2;
+const FINISH: u8 = 5;
+const ABORT: u8 = 6;
+
+fn build_control(buf: &mut Vec<u8>, id: &[u8; 8], size: u64, op: u8, data: &[u8]) {
+    buf.clear();
+    buf.extend_from_slice(b"NXFILE03");
+    buf.extend_from_slice(id);
+    buf.extend_from_slice(&size.to_le_bytes());
+    buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&[op, 0, 0, 0]);
+    buf.extend_from_slice(data);
+    if buf.len().is_multiple_of(64) {
+        buf.push(0);
+    }
+}
+
+fn parse_reply<'a>(req: &[u8], reply: &'a [u8]) -> HostResult<&'a [u8]> {
+    if reply.len() < 24 || req[..16] != reply[..16] {
+        return Err("invalid transfer reply".into());
+    }
+    let rc = u32::from_le_bytes(reply[16..20].try_into()?);
+    match rc {
+        0 => (),
+        0xff000001 => return Err("invalid SD path or transfer state".into()),
+        0xff000002 => return Err("SD destination already exists".into()),
+        0xff000003 => return Err("file size or SHA-256 mismatch".into()),
+        0xff000004 => return Err("not enough free space on SD card".into()),
+        0xff000005 => return Err("protected SD path".into()),
+        0xff000006 => {
+            return Err("active application or transfer. Close it before proceeding".into());
+        }
+        0xff000007 => {
+            return Err("V2 model or reviewed emuMMC boot configuration did not match".into());
+        }
+        0xff000008 => return Err("package, digest or capture validation failed".into()),
+        0xff000009 => {
+            return Err("restore failed. Do not reboot. Restore the host backup via UMS".into());
+        }
+        0xff00000a => return Err("RTC verification failed. Check Hekate manually".into()),
+        0x202 => return Err("SD path not found".into()),
+        0x402 => return Err("SD destination already exists".into()),
+        _ => return Err(format!("Switch filesystem error 0x{rc:08x}").into()),
+    }
+    let len = u32::from_le_bytes(reply[20..24].try_into()?) as usize;
+    if len > CONTROL_SIZE - 24
+        || reply.len() != 24 + len + usize::from((24 + len).is_multiple_of(64))
+    {
+        return Err("invalid transfer length".into());
+    }
+    Ok(&reply[24..24 + len])
+}
+
+pub(crate) struct Transfer {
+    pub(crate) usb: Usb,
+    id: [u8; 8],
+    packet: Vec<u8>,
+    reply: [u8; CONTROL_SIZE],
+}
+
+impl Transfer {
+    pub(crate) fn open(management: bool) -> HostResult<Self> {
+        let usb = connect()?.ok_or("Switch disconnected")?;
+        let status = usb.status()?;
+        if status["transfer_version"] != 2 {
+            return Err("update the Switch sysmodule to the latest Phase 2 build".into());
+        }
+        if management && status["file_management"] != true {
+            return Err("install the file management sysmodule first".into());
+        }
+        let id = (SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64).to_le_bytes();
+        Ok(Self {
+            usb,
+            id,
+            packet: Vec::with_capacity(1024),
+            reply: [0; CONTROL_SIZE],
+        })
+    }
+
+    pub(crate) fn control(&mut self, op: u8, size: u64, data: &[u8]) -> HostResult<&[u8]> {
+        build_control(&mut self.packet, &self.id, size, op, data);
+        self.usb.send(&self.packet, TIMEOUT)?;
+        let n = self
+            .usb
+            .handle
+            .read_bulk(self.usb.input, &mut self.reply, TIMEOUT)?;
+        parse_reply(&self.packet, &self.reply[..n])
+    }
+
+    pub(crate) fn copy(
+        &mut self,
+        remote: &str,
+        mut file: File,
+        upload: bool,
+        expected_size: u64,
+    ) -> HostResult<Value> {
+        let op = if upload { PUT } else { GET };
+        let size = u64::from_le_bytes(
+            self.control(op, expected_size, remote.as_bytes())?
+                .try_into()?,
+        );
+        if upload && size != expected_size {
+            return Err("unexpected upload size".into());
+        }
+        let mut sha = Sha256::new();
+        let mut buffer = vec![0; STREAM_CHUNK];
+        let mut offset = 0u64;
+        while offset < size {
+            let n = (size - offset).min(STREAM_CHUNK as u64) as usize;
+            let block = &mut buffer[..n];
+            if upload {
+                file.read_exact(block)?;
+                self.usb.send(block, TIMEOUT)?;
+            } else {
+                self.usb.recv_exact(block, TIMEOUT)?;
+                file.write_all(block)?;
+            }
+            sha.update(&*block);
+            offset += n as u64;
+        }
+        if upload && file.metadata()?.len() != size {
+            return Err("source changed size".into());
+        }
+        if !upload {
+            file.sync_all()?;
+        }
+        let hash = sha.finalize();
+        self.control(FINISH, 0, &hash)?;
+        Ok(
+            json!({"sd_path":remote,"bytes":size,"sha256":hash.iter().map(|b|format!("{b:02x}")).collect::<String>()}),
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub enum Action {
+    List = 7,
+    Mkdir = 9,
+    Move = 10,
+    Remove = 11,
+}
+const NEXT: u8 = 8;
+
+fn parse_page(mut body: &[u8], entries: &mut Vec<Value>) -> HostResult<()> {
+    while !body.is_empty() {
+        if body.len() < 11 || body[0] > 1 {
+            return Err("invalid directory entry".into());
+        }
+        let size = u64::from_le_bytes(body[1..9].try_into()?);
+        let end = body[9..]
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or("unterminated name")?
+            + 9;
+        let name = std::str::from_utf8(&body[9..end])?;
+        if name.is_empty() || name.contains('/') || matches!(name, "." | "..") {
+            return Err("invalid entry name".into());
+        }
+        entries.push(if body[0] == 0 {
+            json!({"name":name,"type":"directory"})
+        } else {
+            json!({"name":name,"type":"file","bytes":size})
+        });
+        body = &body[end + 1..];
+    }
+    Ok(())
+}
+
+pub fn manage(action: Action, path: &str, dest: Option<&str>) -> HostResult<Value> {
+    if !matches!(action, Action::List) || path != "/" {
+        validate_path(path)?;
+    }
+    let mut payload = path.as_bytes().to_vec();
+    let mut split = 0;
+    if matches!(action, Action::Move) {
+        let target = dest.ok_or("missing destination")?;
+        validate_path(target)?;
+        split = payload.len() as u64;
+        payload.extend_from_slice(target.as_bytes());
+    }
+    let mut tx = Transfer::open(true)?;
+    let mut body = tx.control(action as u8, split, &payload)?;
+    if matches!(action, Action::List) {
+        let mut entries = Vec::new();
+        while !body.is_empty() {
+            parse_page(body, &mut entries)?;
+            body = tx.control(NEXT, 0, &[])?;
+        }
+        return Ok(json!({"path":path,"entries":entries}));
+    }
+    Ok(json!({"ok":true,"path":path,"destination":dest}))
+}
+
+fn validate_path(remote: &str) -> HostResult<()> {
+    if !remote.starts_with('/')
+        || remote.len() > 768
+        || remote[1..].split('/').any(|s| {
+            s.is_empty()
+                || s.ends_with(['.', ' '])
+                || s.contains(['\\', ':', '*', '?', '"', '<', '>', '|'])
+                || s.chars().any(char::is_control)
+        })
+    {
+        return Err("use an absolute SD file path such as /switch/test.bin".into());
+    }
+    Ok(())
+}
+
+pub fn transfer(upload: bool, local: &Path, remote: &str) -> HostResult<Value> {
+    validate_path(remote)?;
+    let mut tmp = None;
+    let file = if upload {
+        let f = File::open(local)?;
+        if !f.metadata()?.is_file() {
+            return Err("expected a regular file".into());
+        }
+        f
+    } else {
+        if local.try_exists()? {
+            return Err("local destination already exists".into());
+        }
+        tmp.insert(NamedTempFile::new_in(
+            local.parent().ok_or("missing parent")?,
+        )?)
+        .reopen()?
+    };
+    let size = if upload { file.metadata()?.len() } else { 0 };
+    if size > u32::MAX as u64 {
+        return Err("exceeds FAT32 file size limit".into());
+    }
+    let mut tx = Transfer::open(false)?;
+    let result = tx.copy(remote, file, upload, size);
+    if result.is_err() {
+        let _ = tx.control(ABORT, 0, &[]);
+    } else if let Some(temp) = tmp {
+        temp.persist_noclobber(local)?;
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_bad_sd_paths_before_opening_usb() {
+        for path in [
+            "", "/", "a", "/a/../b", "/a//b", "/a.", "/a\\b", "/a\0b", "/d/",
+        ] {
+            let err = transfer(true, Path::new("unused"), path).unwrap_err();
+            assert!(err.to_string().contains("absolute SD"), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn directory_records_and_root_guard() {
+        let mut entries = Vec::new();
+        parse_page(
+            b"\0\0\0\0\0\0\0\0\0dir\0\x01\x05\0\0\0\0\0\0\0a.txt\0",
+            &mut entries,
+        )
+        .unwrap();
+        assert_eq!(entries[0]["type"], "directory");
+        assert_eq!(entries[1]["bytes"], 5);
+        assert!(parse_page(&[1; 12], &mut entries).is_err());
+        assert!(
+            manage(Action::Remove, "/", None)
+                .unwrap_err()
+                .to_string()
+                .contains("absolute SD")
+        );
+        assert!(
+            manage(Action::Move, "/a", Some("/../b"))
+                .unwrap_err()
+                .to_string()
+                .contains("absolute SD")
+        );
+    }
+
+    #[test]
+    fn preserves_local_files() {
+        let f = NamedTempFile::new().unwrap();
+        std::fs::write(f.path(), b"keep").unwrap();
+        let err = transfer(false, f.path(), "/example").unwrap_err();
+        assert!(err.to_string().contains("already exists"));
+        assert_eq!(std::fs::read(f.path()).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn frames_control_packets_and_parses_errors() {
+        let id = *b"12345678";
+        let mut req = Vec::new();
+        // 32-byte header + 32-byte SHA-256 = 64 bytes -> must pad to 65 bytes.
+        build_control(&mut req, &id, 0, FINISH, &[0xaa; 32]);
+        assert_eq!(req.len(), 65);
+        assert_eq!(&req[..8], b"NXFILE03");
+        assert_eq!(req[28], FINISH);
+
+        // 24-byte OK reply with 8-byte size = 32 bytes (not multiple of 64 -> no pad).
+        let mut rep = Vec::new();
+        rep.extend_from_slice(&req[..16]);
+        rep.extend_from_slice(&0u32.to_le_bytes());
+        rep.extend_from_slice(&8u32.to_le_bytes());
+        rep.extend_from_slice(&12345u64.to_le_bytes());
+        let body = parse_reply(&req, &rep).unwrap();
+        assert_eq!(u64::from_le_bytes(body.try_into().unwrap()), 12345);
+
+        // NO_SPACE error code mapping.
+        rep[16..20].copy_from_slice(&0xff000004u32.to_le_bytes());
+        rep[20..24].copy_from_slice(&0u32.to_le_bytes());
+        rep.truncate(24);
+        assert!(
+            parse_reply(&req, &rep)
+                .unwrap_err()
+                .to_string()
+                .contains("free space")
+        );
+    }
+}
