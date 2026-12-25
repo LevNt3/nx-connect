@@ -6,7 +6,7 @@ CC := aarch64-none-elf-gcc
 .PHONY: all
 all: $(OUT)/exefs.nsp
 
-$(OUT)/exefs.nsp: main.c files.c dev.c install.c lan.c lock.c dev.h files.h install.h lan.h npdm.json Makefile
+$(OUT)/exefs.nsp: main.c files.c dev.c install.c lan.c lock.c dev.h files.h install.h lan.h npdm.json package.py Makefile
 	mkdir -p build/exefs $(OUT)/flags
 	$(CC) -Os -Wall -Wextra -Werror -fPIE -ffunction-sections -fdata-sections \
 		-march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -D__SWITCH__ \
@@ -14,6 +14,6 @@ $(OUT)/exefs.nsp: main.c files.c dev.c install.c lan.c lock.c dev.h files.h inst
 		'-Wl,--defsym=nx_build_id=ADDR(.note.gnu.build-id)+16' main.c files.c dev.c install.c lan.c lock.c -ljpeg -lnx -o build/nx-connect.elf
 	elf2nso build/nx-connect.elf build/exefs/main
 	npdmtool npdm.json build/exefs/main.npdm
-	build_pfs0 build/exefs $@
+	python3 package.py $@
 	touch $(OUT)/flags/boot2.flag
 	cp libnx-LICENSE.md libjpeg-turbo-LICENSE.md build/

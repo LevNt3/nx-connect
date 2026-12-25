@@ -1,0 +1,2 @@
+# NX Connect and other homebrew sharing this USB ID. Grant the active desktop user access.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="057e", ATTR{idProduct}=="3000", TAG+="uaccess", ENV{MTP_NO_PROBE}="1"
