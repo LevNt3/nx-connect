@@ -1,6 +1,7 @@
 mod dev;
 mod files;
 mod install;
+mod lan;
 use files::Action;
 use rmcp::{
     ServerHandler, ServiceExt, handler::server::wrapper::Parameters, schemars, tool, tool_handler,
@@ -16,7 +17,7 @@ use std::{
 type HostResult<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 const TIMEOUT: Duration = Duration::from_secs(2);
 
-fn decode(request: &[u8; 16], reply: &[u8]) -> HostResult<Value> {
+fn decode(request: &[u8; 16], reply: &[u8], transport: &str, address: Option<String>) -> HostResult<Value> {
     if reply.len() != 24 || !reply.starts_with(request) {
         return Err("invalid or stale NX Connect response".into());
     }
@@ -25,32 +26,42 @@ fn decode(request: &[u8; 16], reply: &[u8]) -> HostResult<Value> {
         255 => None,
         _ => return Err("invalid battery reading".into()),
     };
-    Ok(json!({
-        "connected":true, "transport":"usb", "os":"Atmosphère",
+    let mut obj = json!({
+        "connected":true, "transport":transport, "os":"Atmosphère",
         "model":match reply[16] {3=>"Switch V2 (Mariko / Iowa)", _=>"unknown"},
         "product_model_id":reply[16],
         "firmware":format!("{}.{}.{}",reply[17],reply[18],reply[19]),
         "battery_percent":battery, "file_transfer":reply[21]>=1,
         "transfer_version":reply[21], "file_management":reply[22]==1,
         "development":reply[23]>=1, "controller":reply[23]>=2, "install":reply[23]>=3,
-        "boot_select":reply[23]>=4
-    }))
+        "boot_select":reply[23]>=4, "lan_support":reply[23]>=5,
+        "unlock_request":reply[23]>=6, "boot_unlock":reply[23]>=7
+    });
+    if let Some(addr) = address {
+        obj["address"] = json!(addr);
+    }
+    Ok(obj)
 }
 
-struct Usb {
+struct UsbRaw {
     handle: rusb::DeviceHandle<rusb::GlobalContext>,
     input: u8,
     output: u8,
 }
 
+enum Usb {
+    Direct(UsbRaw),
+    Lan(lan::LanLink),
+}
+
 fn status() -> HostResult<Value> {
     match connect()? {
         Some(usb) => usb.status(),
-        None => Ok(json!({"connected":false,"transport":"usb"})),
+        None => Ok(json!({"connected":false,"transport":"none"})),
     }
 }
 
-fn connect() -> HostResult<Option<Usb>> {
+fn connect_usb() -> HostResult<Option<UsbRaw>> {
     // Re-enumerate on each poll so a replug never reuses a stale device handle.
     let mut found = None;
     for device in rusb::devices()?.iter() {
@@ -95,42 +106,94 @@ fn connect() -> HostResult<Option<Usb>> {
     };
     let handle = device.open()?;
     handle.claim_interface(interface)?;
-    Ok(Some(Usb {
+    Ok(Some(UsbRaw {
         handle,
         input,
         output,
     }))
 }
 
-impl Usb {
-    fn send(&self, mut bytes: &[u8], timeout: Duration) -> HostResult<()> {
-        while !bytes.is_empty() {
-            let n = self.handle.write_bulk(self.output, bytes, timeout)?;
-            if n == 0 {
-                return Err("short USB write".into());
-            }
-            bytes = &bytes[n..];
+fn connect() -> HostResult<Option<Usb>> {
+    let pref = std::env::var("NX_TRANSPORT").unwrap_or_default();
+    if !pref.eq_ignore_ascii_case("lan") {
+        if let Some(raw) = connect_usb()? {
+            return Ok(Some(Usb::Direct(raw)));
         }
-        Ok(())
+        if pref.eq_ignore_ascii_case("usb") {
+            return Ok(None);
+        }
     }
-    fn recv_exact(&self, mut bytes: &mut [u8], timeout: Duration) -> HostResult<()> {
-        while !bytes.is_empty() {
-            let n = self.handle.read_bulk(self.input, bytes, timeout)?;
-            if n == 0 {
-                return Err("short USB read".into());
-            }
-            bytes = &mut bytes[n..];
+    if let Some((ip, port, token)) = lan::load_config() {
+        match lan::LanLink::connect(ip, port, &token) {
+            Ok(link) => return Ok(Some(Usb::Lan(link))),
+            Err(e) if pref.eq_ignore_ascii_case("lan") => return Err(e),
+            Err(_) => {}
         }
-        Ok(())
+    } else if pref.eq_ignore_ascii_case("lan") {
+        return Err("LAN is not configured (run lan-setup or set NX_LAN_HOST and NX_LAN_TOKEN)".into());
+    }
+    Ok(None)
+}
+
+impl Usb {
+    pub(crate) fn transport_name(&self) -> &'static str {
+        match self {
+            Usb::Direct(_) => "usb",
+            Usb::Lan(_) => "lan",
+        }
+    }
+    fn send(&self, bytes: &[u8], timeout: Duration) -> HostResult<()> {
+        match self {
+            Usb::Direct(u) => {
+                let mut rem = bytes;
+                while !rem.is_empty() {
+                    let n = u.handle.write_bulk(u.output, rem, timeout)?;
+                    if n == 0 {
+                        return Err("short USB write".into());
+                    }
+                    rem = &rem[n..];
+                }
+                Ok(())
+            }
+            Usb::Lan(l) => l.send(bytes, timeout),
+        }
+    }
+    fn recv_exact(&self, bytes: &mut [u8], timeout: Duration) -> HostResult<()> {
+        match self {
+            Usb::Direct(u) => {
+                let mut rem = bytes;
+                while !rem.is_empty() {
+                    let n = u.handle.read_bulk(u.input, rem, timeout)?;
+                    if n == 0 {
+                        return Err("short USB read".into());
+                    }
+                    rem = &mut rem[n..];
+                }
+                Ok(())
+            }
+            Usb::Lan(l) => l.recv_exact(bytes, timeout),
+        }
+    }
+    pub(crate) fn exchange(&self, req: &[u8], reply: &mut [u8], timeout: Duration) -> HostResult<usize> {
+        match self {
+            Usb::Direct(u) => {
+                self.send(req, timeout)?;
+                Ok(u.handle.read_bulk(u.input, reply, timeout)?)
+            }
+            Usb::Lan(l) => l.exchange(req, reply, timeout),
+        }
     }
     fn status(&self) -> HostResult<Value> {
         let mut request = *b"NXSTAT01........";
         let id = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
         request[8..].copy_from_slice(&id.to_le_bytes());
-        self.send(&request, TIMEOUT)?;
         let mut reply = [0; 1024];
-        let len = self.handle.read_bulk(self.input, &mut reply, TIMEOUT)?;
-        decode(&request, &reply[..len])
+        let len = self.exchange(&request, &mut reply, TIMEOUT)?;
+        let addr = match self {
+            Usb::Direct(_) => None,
+            Usb::Lan(l) => Some(l.addr.to_string()),
+        };
+        decode(&request, &reply[..len], self.transport_name(), addr)
     }
 }
 
@@ -199,7 +262,7 @@ struct RebootArgs {
     confirm: bool,
     /// Optional boot target: Hekate entry name, ID, list:idx (e.g. "0:1", "1:1"), "hekate", or "ums". Defaults to Atmosphere emuMMC.
     target: Option<String>,
-    /// Automatically detect the initial lock screen and unlock to HOME after an Atmosphere reboot (default true).
+    /// Automatically detect the initial lock screen and unlock to HOME after an emuMMC reboot (default true).
     unlock: Option<bool>,
 }
 
@@ -282,7 +345,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Request a one-time Mariko RTC boot to Atmosphere emuMMC (default) or a specified Hekate entry, 'hekate' menu, or 'ums'. Automatically detects the lock screen and unlocks to HOME on Atmosphere unless unlock=false."
+        description = "Request a one-time Mariko RTC boot to Atmosphere emuMMC (default) or a specified Hekate entry, 'hekate' menu, or 'ums'. Automatically detects the lock screen and unlocks to HOME on emuMMC unless unlock=false."
     )]
     async fn device_reboot(
         &self,
@@ -368,6 +431,11 @@ impl Server {
         dev_job(install::list_titles).await
     }
 
+    #[tool(description = "Query the Switch LAN listener status, port, and current Wi-Fi IP address.")]
+    async fn lan_status(&self) -> Result<String, String> {
+        dev_job(lan::lan_status).await
+    }
+
     #[tool(description = "List an SD directory by absolute path. Use / for root.")]
     async fn file_list(&self, Parameters(args): Parameters<SdPath>) -> Result<String, String> {
         manage_tool(Action::List, args.path, None).await
@@ -451,6 +519,15 @@ async fn main() -> HostResult<()> {
             println!("{}", install::install_title(path.as_ref(), storage)?)
         }
         [cmd] if cmd == "titles" => println!("{}", install::list_titles()?),
+        [cmd] if cmd == "lan-status" => println!("{}", lan::lan_status()?),
+        [cmd, cidr] if cmd == "lan-setup" => println!("{}", lan::lan_setup(cidr, 7331, None)?),
+        [cmd, cidr, port] if cmd == "lan-setup" => {
+            println!("{}", lan::lan_setup(cidr, port.parse()?, None)?)
+        }
+        [cmd, cidr, port, ip] if cmd == "lan-setup" => {
+            println!("{}", lan::lan_setup(cidr, port.parse()?, Some(ip))?)
+        }
+        [cmd, host] if cmd == "lan-host" => println!("{}", lan::lan_set_host(host)?),
         [cmd] if cmd == "boot-entries" => println!("{}", dev::boot_entries()?),
         [cmd, yes] if cmd == "reboot" && yes == "--yes" => println!("{}", dev::reboot(None, true)?),
         [cmd, yes, flag] if cmd == "reboot" && yes == "--yes" && flag == "--no-unlock" => {
@@ -499,7 +576,7 @@ async fn main() -> HostResult<()> {
         }
         _ => {
             return Err(
-                "usage: nx-connect status | watch | mcp | push LOCAL /SD | pull /SD LOCAL | ls [/SD] | mkdir /SD | mv /FROM /TO | rm --yes /SD | build-id | update EXEFS.NSP | boot-entries | reboot --yes [--no-unlock] [TARGET] | screenshot NEW.jpg | unlock --yes [--wait] | input STEP... | detach | install [--sd|--nand] FILE | titles".into(),
+                "usage: nx-connect status | watch | mcp | push LOCAL /SD | pull /SD LOCAL | ls [/SD] | mkdir /SD | mv /FROM /TO | rm --yes /SD | build-id | update EXEFS.NSP | boot-entries | reboot --yes [--no-unlock] [TARGET] | screenshot NEW.jpg | unlock --yes [--wait] | input STEP... | detach | install [--sd|--nand] FILE | titles | lan-status | lan-setup CIDR [PORT] [SWITCH_IP] | lan-host IP[:PORT]".into(),
             );
         }
     }
@@ -515,28 +592,34 @@ mod tests {
         let mut reply = [0; 24];
         reply[..16].copy_from_slice(req);
         reply[16..21].copy_from_slice(&[3, 20, 1, 2, 87]);
-        let s = decode(req, &reply).unwrap();
+        let s = decode(req, &reply, "usb", None).unwrap();
         assert_eq!(s["firmware"], "20.1.2");
         assert_eq!(s["battery_percent"], 87);
         assert_eq!(s["file_transfer"], false);
         assert_eq!(s["transfer_version"], 0);
         reply[21] = 2;
-        reply[23] = 4;
-        let s2 = decode(req, &reply).unwrap();
+        reply[23] = 5;
+        let s2 = decode(req, &reply, "lan", Some("192.168.1.42:7331".into())).unwrap();
+        assert_eq!(s2["transport"], "lan");
+        assert_eq!(s2["address"], "192.168.1.42:7331");
         assert_eq!(s2["file_transfer"], true);
         assert_eq!(s2["transfer_version"], 2);
         assert_eq!(s2["development"], true);
         assert_eq!(s2["controller"], true);
         assert_eq!(s2["install"], true);
         assert_eq!(s2["boot_select"], true);
+        assert_eq!(s2["lan_support"], true);
+        assert_eq!(s2["boot_unlock"], false);
+        reply[23] = 7;
+        assert_eq!(decode(req, &reply, "usb", None).unwrap()["boot_unlock"], true);
         reply[21] = 0;
         reply[23] = 0;
-        assert!(decode(req, &reply[..23]).is_err());
+        assert!(decode(req, &reply[..23], "usb", None).is_err());
         reply[20] = 101;
-        assert!(decode(req, &reply).is_err());
+        assert!(decode(req, &reply, "usb", None).is_err());
         reply[20] = 255;
-        assert!(decode(req, &reply).unwrap()["battery_percent"].is_null());
+        assert!(decode(req, &reply, "usb", None).unwrap()["battery_percent"].is_null());
         reply[8] ^= 1;
-        assert!(decode(req, &reply).is_err());
+        assert!(decode(req, &reply, "usb", None).is_err());
     }
 }

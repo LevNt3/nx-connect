@@ -1,5 +1,6 @@
 #include "install.h"
 #include "files.h"
+#include "lan.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -121,6 +122,26 @@ static Result nca_begin(const u8 *data, u32 len, u8 *reply, u32 *out) {
 
 void install_stream_nca(void) {
     if (!inst.active) return;
+    if (lan_is_active()) {
+        u64 written = 0;
+        Result write_rc = 0;
+        while (written < inst.size) {
+            u64 rem = inst.size - written;
+            u32 want = rem > STREAM_CHUNK ? STREAM_CHUNK : (u32)rem;
+            if (!io_read_exact(io_buf[0], want)) {
+                install_reset();
+                return;
+            }
+            if (R_SUCCEEDED(write_rc)) {
+                write_rc = ncmContentStorageWritePlaceHolder(&inst.cs, &inst.ph_id, written, io_buf[0], want);
+                if (R_SUCCEEDED(write_rc)) sha256ContextUpdate(&inst.sha, io_buf[0], want);
+            }
+            written += want;
+            inst.offset = written;
+        }
+        inst.io_rc = write_rc;
+        return;
+    }
     Event *evt = usbCommsGetReadCompletionEvent(0);
     if (!evt) {
         install_reset();

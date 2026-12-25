@@ -98,11 +98,7 @@ impl Transfer {
 
     pub(crate) fn control(&mut self, op: u8, size: u64, data: &[u8]) -> HostResult<&[u8]> {
         build_control(&mut self.packet, &self.id, size, op, data);
-        self.usb.send(&self.packet, TIMEOUT)?;
-        let n = self
-            .usb
-            .handle
-            .read_bulk(self.usb.input, &mut self.reply, TIMEOUT)?;
+        let n = self.usb.exchange(&self.packet, &mut self.reply, TIMEOUT)?;
         parse_reply(&self.packet, &self.reply[..n])
     }
 

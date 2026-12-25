@@ -52,11 +52,14 @@ The earlier module cannot replace itself. Upgrade once using the offline steps a
 | `detach` | `controller_detach` |
 | `install [--sd\|--nand] FILE` | `game_install` (`confirm: true`) |
 | `titles` | `title_list` |
+| `lan-status` | `lan_status` |
+| `lan-setup CIDR [PORT] [IP]` | — (USB only) |
+| `lan-host IP[:PORT]` | — |
 
 For MCP set `NX_BUILD` to the trusted package path at server launch. Update, reboot and unlock require `confirm: true`. Close games first. `boot-entries` dynamically parses `/bootloader/hekate_ipl.ini` and `/bootloader/ini/*.ini` (ASCII order, matching Hekate) without modifying defaults. `update` verifies an Atmosphère emuMMC entry exists before staging; `reboot --yes` defaults to that Atmosphère emuMMC entry, or accepts any entry name/ID/`list:idx` (`0:1`, `1:1`, up to index 15 via Mariko RTC), `hekate` (Hekate menu), or `ums` (SD UMS). Non-Atmosphère targets confirm USB disconnect and report `external_os_unverified` until that OS provides evidence.
 
-1. Update with a trusted NX Connect package (up to 256 KiB). The host checks the running build, saves and verifies the old file under `~/.local/state/nx-connect/backups/`, then stages a snapshot. The module checks both hashes and keeps the previous file as `backup-*` beside the live file. The host reads back the replacement. If unchanged, no update is needed.
-2. After successful verification, request reboot. Allow over 120 seconds for the MCP call. The host checks USB disappearance, reconnection, and the expected executable ID. On Atmosphère targets it then polls live screenshots locally (decoding JPEGs with `zune-jpeg`, no LLM round-trip), waits for two consecutive frames matching the initial lock screen, sends the four A presses (~1.25 s), and verifies HOME automatically — skipping input if already on HOME or stopping without input on unknown screens. Pass `--no-unlock` (or MCP `unlock: false`) to skip auto-unlock.
+1. Update with a trusted NX Connect package (up to 512 KiB with the new updater, 256 KiB on older builds). The host checks the running build, saves and verifies the old file under `~/.local/state/nx-connect/backups/`, then stages a snapshot. The module checks both hashes and keeps the previous file as `backup-*` beside the live file. The host reads back the replacement. If unchanged, no update is needed.
+2. After successful verification, request reboot. Allow over 120 seconds for the MCP call. For an emuMMC reboot, the CLI and MCP request one local unlock unless you pass `--no-unlock` or `unlock: false`. On builds with `boot_unlock: true`, the Switch consumes a single-use SD request (expires after 120 seconds) before starting USB and LAN. It looks for two consecutive dark-theme lock screens for up to 30 seconds, checks for an active game and sends four A presses once if idle. The host checks the running build, reads the button count and checks HOME without sending more input. Older modules use host-side detection. A normal power-on without a pending request does not send input.
 3. For manual wakes, run `unlock --yes` (or `unlock --yes --wait` / MCP `wait: true` to wait up to 25 s for USB + lock screen). Inspect a fresh screenshot before testing if `home_verified` is false.
 
 If an operation times out, inspect the console and installed file before retrying. Power loss between renames or a bad build can leave NX Connect unavailable. Restore the previous `exefs.nsp` via Hekate UMS or an SD reader. There is no automatic crash recovery.
@@ -87,9 +90,22 @@ target/release/nx-connect install --nand ./update.nsp
 
 MCP exposes `title_list` and `game_install` (`{"local":"game.nsz","storage":"sd","confirm":true}` relative to `NX_FILES`).
 
+## Optional home LAN transport
+
+LAN support is disabled by default until `/config/nx-connect/lan.ini` is configured. When enabled, the sysmodule listens on the configured port only when Wi-Fi has an IP, drops peers outside the configured RFC1918 `allow_cidr`, and requires `Authorization: Bearer <token>` on every request (`GET /status` for quick JSON checks and `POST /session` for framed NX Connect operations). The host always prefers USB when both are available (override with `NX_TRANSPORT=lan` or `NX_TRANSPORT=usb`) and refuses to send the token to non-private IPv4 addresses. Plain HTTP leaves the token visible on the local network; TLS is deferred.
+
+```sh
+# While connected over USB (generates a 32-byte random token, writes /config/nx-connect/lan.ini & ~/.config/nx-connect/lan.json):
+target/release/nx-connect lan-setup 192.168.1.0/24
+target/release/nx-connect reboot --yes
+target/release/nx-connect lan-status            # check listening=true and switch_ip
+target/release/nx-connect lan-host 192.168.1.42 # save Switch IP locally (or set NX_LAN_HOST / NX_LAN_TOKEN)
+NX_TRANSPORT=lan target/release/nx-connect status
+```
+
 ## Build on Linux
 
-Use Rust with edition 2024 support, a C compiler and Podman. The host builds its own libusb. The Switch build uses devkitA64 and libnx.
+Use Rust with edition 2024 support, a C compiler and Podman. The host builds its own libusb. The Switch build uses devkitA64, libnx and the devkitPro switch-libjpeg-turbo port. This software is based in part on the work of the Independent JPEG Group.
 
 ```sh
 cargo test --locked
@@ -99,7 +115,7 @@ podman run --rm --network=none -v "$PWD/switch:/src:Z" -w /src \
   docker.io/devkitpro/devkita64@sha256:82575ea78651b530b2e232bb3799cfd1fe331514e053d5f724bb4b28191fb79d make -B
 ```
 
-With a local devkitPro installation use `make -C switch -B` instead. Include `switch/libnx-LICENSE.md` with the sysmodule.
+With a local devkitPro installation use `make -C switch -B` instead. Include both license files from `switch/build/` with the sysmodule. If the running updater only supports 256 KiB, install the new package offline using the upgrade steps above.
 
 ## First hardware check
 
@@ -118,6 +134,10 @@ General controller emulation (`"controller":true`, build `cf0b48f6…`) was depl
 Background game installation (`"install":true`, build `efabc203…`) passed end-to-end hardware verification on the V2 in flight mode: streamed both a 53 MiB Base NSZ (`0100cd801ce5e000` v0, 83.0 MiB uncompressed, 4 NCAs + 1 ticket in 4.65 s = 17.9 MiB/s) and a 37 MiB 173-section Update NSZ (`0100cd801ce5e800` v851968, 84.6 MiB uncompressed, 4 NCAs + 1 ticket in 4.58 s = 18.5 MiB/s) directly to SD; verified via CLI `titles` / MCP `title_list`, HOME menu screenshot, and Software Information (`Ver. 1.1.3`).
 
 Phase 3 dynamic Hekate discovery and targeted Mariko RTC reboot (`"boot_select":true`, build `fb965d40…`) passed hardware verification on the V2 in flight mode: CLI `boot-entries` and MCP `boot_entries` discovered all 3 `hekate_ipl.ini` entries dynamically; `reboot --yes "Atmosphere PKG3 emuMMC"` exercised the 3-byte `[reason, idx, list]` RTC path, reconnected in ~25 s running `fb965d40…`, unlocked to HOME, and MCP `device_reboot` rejected both `confirm=false` and unknown targets.
+
+Phase 4 optional home LAN transport (`"lan_support":true`, build `4b65e089…`) passed full live Wi-Fi verification on the V2 with a private `/24` subnet: `lan-setup` provisioned `/config/nx-connect/lan.ini` and `~/.config/nx-connect/lan.json` (`0600`) over USB; default commands continued to prefer USB while both transports were live; `NX_TRANSPORT=lan` verified HTTP `401` on invalid Bearer token, `200` on `GET /status`, live HOME screenshot (173 KiB), back-to-back 1 MiB upload + download + SHA-256 + byte-exact `cmp` + `rm`, `boot-entries`, `titles`, and MCP `device_status`/`lan_status`/`file_list` over LAN.
+
+With USB unplugged, automatic LAN fallback, verified self-update from `4b65e089` to `a22693ba`, and a one-time Atmosphere PKG3 emuMMC reboot passed on the V2. The host matched the running build over Wi-Fi, but the lock-screen detector timed out without sending input. After a manual wake, LAN unlock sent four A presses in a 2.84-second test and a fresh screenshot confirmed HOME. Build `9e3f1216` then passed the cable-free test with on-device unlock. The module reported four A presses, consumed the request and reached HOME before the host verified the build and screenshot over Wi-Fi. The reboot command took 72 seconds including reconnection.
 
 The module starts at boot and may contend with other USB services. Have a way to access the SD card independently before testing.
 

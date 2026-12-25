@@ -1,5 +1,6 @@
 #include "dev.h"
 #include "files.h"
+#include "lan.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -20,7 +21,7 @@ static Result capture(void) {
 }
 
 void send_screen(void) {
-    usbCommsWrite(jpeg, jpeg_size);
+    io_write_all(jpeg, jpeg_size);
 }
 
 static Result idle(void) {
@@ -221,18 +222,16 @@ static Result verify(FsFileSystem *sd, const char *name, const u8 *expected, boo
     TRY(fsFsOpenFile(sd, path, FsOpenMode_Read, &file));
     s64 size = 0;
     Result rc = fsFileGetSize(&file, &size);
-    if (R_SUCCEEDED(rc) && (size <= 0 || size > STREAM_CHUNK)) rc = BAD_IMAGE;
-    Sha256Context sha;
-    sha256ContextCreate(&sha);
-    for (s64 pos = 0; R_SUCCEEDED(rc) && pos < size; pos += STREAM_CHUNK) {
-        u64 n = size - pos > STREAM_CHUNK ? STREAM_CHUNK : size - pos, got;
-        rc = fsFileRead(&file, pos, io_buf[1], n, 0, &got);
-        if (R_SUCCEEDED(rc) && got != n) rc = BAD_IMAGE;
-        if (R_SUCCEEDED(rc)) sha256ContextUpdate(&sha, io_buf[1], n);
-    }
+    if (R_SUCCEEDED(rc) && (size <= 0 || size > (s64)sizeof jpeg)) rc = BAD_IMAGE;
+    // Reuse the idle capture buffer for packages larger than a transfer chunk.
+    u64 got = 0;
+    if (R_SUCCEEDED(rc)) rc = fsFileRead(&file, 0, jpeg, size, 0, &got);
     fsFileClose(&file);
     if (R_FAILED(rc)) return rc;
-    if (package && !nx_package(io_buf[1], size)) return BAD_IMAGE;
+    if (got != (u64)size || (package && !nx_package(jpeg, got))) return BAD_IMAGE;
+    Sha256Context sha;
+    sha256ContextCreate(&sha);
+    sha256ContextUpdate(&sha, jpeg, got);
     u8 hash[32];
     sha256ContextGetHash(&sha, hash);
     return memcmp(hash, expected, 32) ? BAD_IMAGE : 0;
@@ -262,13 +261,80 @@ static Result has_hekate_ini(FsFileSystem *sd) {
     return R_SUCCEEDED(rc) && size > 0 && size <= 65536 ? 0 : WRONG_BOOT;
 }
 
+static const char unlock_path[FS_MAX_PATH] = MODULE_DIR "unlock.once";
+
+static Result now_seconds(u64 *now) {
+    TRY(timeInitialize());
+    Result rc = timeGetCurrentTime(TimeType_Default, now);
+    timeExit();
+    return rc;
+}
+
+static Result arm_unlock(FsFileSystem *sd) {
+    u64 now;
+    TRY(now_seconds(&now));
+    TRY(fsFsCreateFile(sd, unlock_path, sizeof now, 0));
+    FsFile file;
+    Result rc = fsFsOpenFile(sd, unlock_path, FsOpenMode_Write, &file);
+    if (R_SUCCEEDED(rc)) {
+        rc = fsFileWrite(&file, 0, &now, sizeof now, FsWriteOption_Flush);
+        fsFileClose(&file);
+    }
+    if (R_FAILED(rc)) fsFsDeleteFile(sd, unlock_path);
+    return rc;
+}
+
+static bool consume_unlock(FsFileSystem *sd) {
+    FsFile file;
+    if (R_FAILED(fsFsOpenFile(sd, unlock_path, FsOpenMode_Read, &file))) return false;
+    u64 issued = 0, got = 0, now = 0;
+    Result rc = fsFileRead(&file, 0, &issued, sizeof issued, 0, &got);
+    fsFileClose(&file);
+    // Consume before input so a crash cannot replay the request.
+    return R_SUCCEEDED(fsFsDeleteFile(sd, unlock_path)) && R_SUCCEEDED(rc) &&
+           got == sizeof issued && R_SUCCEEDED(now_seconds(&now)) &&
+           now >= issued && now - issued <= 120;
+}
+
+static u8 boot_presses;
+
+void boot_unlock(void) {
+    if (R_FAILED(fsInitialize())) return;
+    FsFileSystem sd;
+    bool armed = false;
+    if (R_SUCCEEDED(fsOpenSdCardFileSystem(&sd))) {
+        armed = consume_unlock(&sd);
+        fsFsClose(&sd);
+    }
+    fsExit();
+    if (!armed) return;
+
+    // Run before either transport starts, with exclusive use of capture and HID.
+    u64 start = armGetSystemTick();
+    bool previous = false;
+    while (armTicksToNs(armGetSystemTick() - start) < 30000000000ULL) {
+        bool locked = R_SUCCEEDED(capture()) && lock_screen(jpeg, jpeg_size);
+        if (previous && locked) {
+            if (R_SUCCEEDED(idle()) && R_SUCCEEDED(tap_four())) boot_presses = 4;
+            return;
+        }
+        previous = locked;
+        svcSleepThread(250000000);
+    }
+}
+
 Result dev_request(FsFileSystem *sd, u8 *p, u32 len, u32 *out) {
     const u8 op = p[28];
     if (op == INPUT) return pad_input(p + 32, len);
     if (op == REBOOT) {
-        if (len != 0 && len != 3) return BAD_IMAGE;
+        if (len != 0 && len != 3 && len != 4) return BAD_IMAGE;
     } else if (len != (op == INSTALL ? 64 : 0)) {
         return BAD_IMAGE;
+    }
+    if (op == BOOT_INPUT) {
+        p[24] = boot_presses;
+        *out = 1;
+        return 0;
     }
     if (op == BUILD_ID) {
         // The linker places the SHA-1 build ID 16 bytes into the GNU note.
@@ -294,7 +360,7 @@ Result dev_request(FsFileSystem *sd, u8 *p, u32 len, u32 *out) {
     if (R_FAILED(has_hekate_ini(sd))) return WRONG_BOOT;
     if (op == INSTALL) return install(sd, p + 32);
     u8 reason = 1, idx = 1, list = 0;
-    if (len == 3) {
+    if (len >= 3) {
         reason = p[32];
         idx = p[33];
         list = p[34];
@@ -302,5 +368,10 @@ Result dev_request(FsFileSystem *sd, u8 *p, u32 len, u32 *out) {
                   ((reason == 2 || reason == 3) && idx == 0 && list == 0);
         if (!ok) return BAD_IMAGE;
     }
-    return reboot(reason, idx, list);
+    if (len != 4) return reboot(reason, idx, list);
+    if (reason != 1 || p[35] != 1) return BAD_IMAGE;
+    TRY(arm_unlock(sd));
+    rc = reboot(reason, idx, list);
+    if (R_FAILED(rc)) fsFsDeleteFile(sd, unlock_path);
+    return rc;
 }

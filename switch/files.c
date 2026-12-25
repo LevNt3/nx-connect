@@ -1,6 +1,7 @@
 #include "dev.h"
 #include "files.h"
 #include "install.h"
+#include "lan.h"
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
@@ -22,12 +23,16 @@ static struct {
     Sha256Context sha;
 } tx;
 
-static void reset(void) {
+void file_reset(void) {
     if (tx.listing) fsDirClose(&tx.dir);
     if (tx.opened) fsFileClose(&tx.file);
     if (tx.staged) fsFsDeleteFile(&tx.sd, tx.temp);
     if (tx.mounted) fsFsClose(&tx.sd);
     memset(&tx, 0, sizeof tx);
+}
+
+static void reset(void) {
+    file_reset();
 }
 
 static bool valid_path(const u8 *p, u32 len) {
@@ -160,6 +165,26 @@ static Result begin(u8 op, u64 id, u64 size, const u8 *path, u32 len) {
 }
 
 static void stream_upload(void) {
+    if (lan_is_active()) {
+        u64 written = 0;
+        Result write_rc = 0;
+        while (written < tx.size) {
+            u64 rem = tx.size - written;
+            u32 want = rem > STREAM_CHUNK ? STREAM_CHUNK : (u32)rem;
+            if (!io_read_exact(io_buf[0], want)) {
+                reset();
+                return;
+            }
+            if (R_SUCCEEDED(write_rc)) {
+                write_rc = fsFileWrite(&tx.file, written, io_buf[0], want, 0);
+                if (R_SUCCEEDED(write_rc)) sha256ContextUpdate(&tx.sha, io_buf[0], want);
+            }
+            written += want;
+            tx.offset = written;
+        }
+        tx.io_rc = write_rc;
+        return;
+    }
     Event *evt = usbCommsGetReadCompletionEvent(0);
     if (!evt) {
         reset();
@@ -210,6 +235,27 @@ static void stream_upload(void) {
 }
 
 static void stream_download(void) {
+    if (lan_is_active()) {
+        u64 read_off = 0;
+        while (read_off < tx.size) {
+            u64 rem = tx.size - read_off;
+            u32 want = rem > STREAM_CHUNK ? STREAM_CHUNK : (u32)rem;
+            u64 got = 0;
+            Result io_rc = fsFileRead(&tx.file, read_off, io_buf[0], want, 0, &got);
+            if (R_FAILED(io_rc) || got != want) {
+                reset();
+                return;
+            }
+            sha256ContextUpdate(&tx.sha, io_buf[0], want);
+            if (!io_write_all(io_buf[0], want)) {
+                reset();
+                return;
+            }
+            read_off += want;
+            tx.offset = read_off;
+        }
+        return;
+    }
     Event *evt = usbCommsGetWriteCompletionEvent(0);
     if (!evt) {
         reset();
@@ -269,11 +315,17 @@ static Result process(u8 *p, u32 *out) {
     memcpy(&size, p + 16, 8);
     memcpy(&len, p + 24, 4);
     u8 op = p[28];
+    if (op == LAN_INFO) {
+        if (len) return INVALID;
+        Result rc = lan_get_info(p + 24);
+        if (R_SUCCEEDED(rc)) *out = 8;
+        return rc;
+    }
     if (op >= INST_NCA && op <= INST_LIST) {
         if (tx.opened || tx.listing) return BUSY;
         return install_request(p, len, out);
     }
-    if (op >= BUILD_ID && op <= INPUT) {
+    if ((op >= BUILD_ID && op <= INPUT) || op == BOOT_INPUT) {
         if (tx.opened || tx.listing || install_active()) return BUSY;
         if (op == INSTALL || op == REBOOT) {
             Result rc = mount_sd();
@@ -322,7 +374,14 @@ void file_handle(size_t n) {
     memcpy(p + 20, &out, 4);
     size_t reply_len = 24 + out;
     if (reply_len % 64 == 0) p[reply_len++] = 0;
-    if (usbCommsWrite(p, reply_len) != reply_len) {
+    if (lan_is_active()) {
+        u32 flen = (u32)reply_len;
+        if (!io_write_all(&flen, 4) || !io_write_all(p, reply_len)) {
+            reset();
+            install_reset();
+            return;
+        }
+    } else if (usbCommsWrite(p, reply_len) != reply_len) {
         reset();
         install_reset();
         return;
