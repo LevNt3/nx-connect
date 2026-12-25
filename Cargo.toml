@@ -17,6 +17,7 @@ ruzstd = "0.8"
 aes = "0.8"
 ctr = "0.9"
 zune-jpeg = "0.5"
+getrandom = "0.4"
 
 # Keep SHA-256, NSZ decompression/crypto, and JPEG decoding fast even in debug runs.
 [profile.dev.package.sha2]

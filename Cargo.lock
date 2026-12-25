@@ -485,6 +485,7 @@ dependencies = [
  "aes",
  "base64",
  "ctr",
+ "getrandom",
  "rmcp",
  "rusb",
  "ruzstd",

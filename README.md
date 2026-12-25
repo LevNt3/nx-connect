@@ -2,7 +2,7 @@
 
 # NX Connect
 
-Control a modded Nintendo Switch from Linux or an AI assistant (MCP) over USB or home Wi-Fi — no DBI, no Hekate UMS, no app to open on the Switch.
+Control a modded Nintendo Switch from Linux, Windows, macOS, or an AI assistant (MCP) over USB or home Wi-Fi — no DBI, no Hekate UMS, no app to open on the Switch.
 
 **[Download latest release](https://github.com/LevNt3/nx-connect/releases/latest)** · [Command guide](docs/usage.md) · [MCP setup](docs/usage.md#connect-an-ai-assistant) · [Contributing](CONTRIBUTING.md) · [License](LICENSE)
 
@@ -17,19 +17,23 @@ Control a modded Nintendo Switch from Linux or an AI assistant (MCP) over USB or
 
 ## Install
 
-1. Download **`NX-Connect-v0.1.0.zip`** from [Releases](https://github.com/LevNt3/nx-connect/releases/latest) (not the source archive) and extract it.
+1. Download **`NX-Connect-*.zip`** from [Releases](https://github.com/LevNt3/nx-connect/releases/latest) (not the source archive) and extract it.
 2. With your Switch powered off, copy `SD/atmosphere/contents/420000004e584301` onto your microSD card (via card reader or Hekate UMS):
    ```text
    atmosphere/contents/420000004e584301/
    ├── exefs.nsp        # leave here — do not install as a game
    └── flags/boot2.flag # tells Atmosphère to start it at boot
    ```
-3. Boot Atmosphère on emuMMC, connect a USB-C data cable, and run from the extracted `Linux` folder:
-   ```sh
-   chmod +x nx-connect
-   ./nx-connect status
-   ./nx-connect screenshot home.jpg
-   ```
+3. Boot Atmosphère on emuMMC, connect a USB-C data cable, and run from your OS folder:
+   - **Linux** (`Linux/`):
+     ```sh
+     chmod +x nx-connect
+     ./nx-connect status
+     ./nx-connect screenshot home.jpg
+     ```
+   - **Windows** (`Windows/`): install the **WinUSB** driver for `057e:3000` with [Zadig](https://zadig.akeo.ie/) (same as DBI/Awoo; not needed for Wi-Fi), then run `.\nx-connect.exe status`.
+   - **macOS** (`macOS/`, universal Apple Silicon + Intel — *experimental, untested on hardware*): run `xattr -d com.apple.quarantine nx-connect && chmod +x nx-connect`, then `./nx-connect status`.
+
    Expect `"connected":true` and a `home.jpg` capture of your Switch screen.
 
 ## Usage
@@ -49,7 +53,7 @@ See [docs/usage.md](docs/usage.md) for the full command list, [MCP setup](docs/u
 ## Requirements & caveats
 
 - **Tested on:** Switch V2 (Mariko / Iowa) running Atmosphère emuMMC + Hekate, firmware 23.6.0.
-- **Host binary:** Linux x86-64, glibc 2.38+ (or [build from source](CONTRIBUTING.md#build-on-linux)).
+- **Host binaries:** Linux x86-64 (glibc 2.35+), Windows x86-64 (WinUSB via Zadig for USB), macOS universal (Apple Silicon + Intel, *untested on hardware*), or [build from source](CONTRIBUTING.md#build-on-linux).
 - **Security:** Experimental sysmodule. Any USB host has full file, input, and reboot control; optional Wi-Fi uses plain HTTP + Bearer token. Only use on trusted machines and a private home LAN. Back up your SD card first.
 - **Sleep:** Cannot wake a sleeping Switch — press POWER to wake it.
 

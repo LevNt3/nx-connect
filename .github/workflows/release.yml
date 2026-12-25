@@ -1,0 +1,176 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  DEVKITA64_IMAGE: docker.io/devkitpro/devkita64@sha256:82575ea78651b530b2e232bb3799cfd1fe331514e053d5f724bb4b28191fb79d
+
+jobs:
+  switch:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Switch sysmodule & audit SVCs
+        run: |
+          docker run --rm --network=none -v "$PWD/switch:/src" -w /src "$DEVKITA64_IMAGE" sh -c '
+            set -e
+            make -B
+            /opt/devkitpro/devkitA64/bin/aarch64-none-elf-objdump -d build/nx-connect.elf > build/disasm.txt
+          '
+          python3 - <<'PY'
+          import json, re
+          from pathlib import Path
+          npdm = json.loads(Path("switch/npdm.json").read_text())
+          allowed = {int(v, 16) for c in npdm["kernel_capabilities"] if c["type"] == "syscalls" for v in c["value"].values()}
+          used = {int(m, 16) for m in re.findall(r"\bsvc\s+#0x([0-9a-fA-F]+)", Path("switch/build/disasm.txt").read_text())}
+          missing = used - allowed
+          assert not missing, f"Missing SVCs in npdm.json: {[hex(x) for x in missing]}"
+          nsp = Path("switch/build/sd/atmosphere/contents/420000004e584301/exefs.nsp").read_bytes()
+          assert nsp.startswith(b"PFS0") and 512 <= len(nsp) <= 524288, len(nsp)
+          print(f"Switch NSP OK: {len(nsp)} bytes, build_id={nsp[160:180].hex()}")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: switch-sd
+          path: |
+            switch/build/sd/atmosphere/contents/420000004e584301/exefs.nsp
+            switch/build/sd/atmosphere/contents/420000004e584301/flags/boot2.flag
+            switch/libnx-LICENSE.md
+            switch/libjpeg-turbo-LICENSE.md
+
+  host-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install libudev-dev
+        run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: host-linux
+          path: |
+            target/release/nx-connect
+            packaging/70-nx-connect.rules
+
+  host-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: host-windows
+          path: target/release/nx-connect.exe
+
+  host-macos:
+    runs-on: macos-14
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - run: cargo test --locked
+      - run: cargo build --release --locked --target aarch64-apple-darwin
+      - run: cargo build --release --locked --target x86_64-apple-darwin
+      - name: Create universal macOS binary
+        run: |
+          mkdir -p dist-macos
+          lipo -create \
+            target/aarch64-apple-darwin/release/nx-connect \
+            target/x86_64-apple-darwin/release/nx-connect \
+            -output dist-macos/nx-connect
+          chmod +x dist-macos/nx-connect
+          lipo -info dist-macos/nx-connect
+      - uses: actions/upload-artifact@v4
+        with:
+          name: host-macos
+          path: dist-macos/nx-connect
+
+  package:
+    needs: [switch, host-linux, host-windows, host-macos]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Package release ZIP and checksums
+        run: |
+          set -eu
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+            TAG="dev-${GITHUB_SHA::7}"
+          fi
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+
+          ROOT="stage/NX-Connect"
+          mkdir -p "$ROOT/SD/atmosphere/contents/420000004e584301/flags" \
+                   "$ROOT/Linux" "$ROOT/Windows" "$ROOT/macOS" "$ROOT/docs" "$ROOT/licenses"
+
+          cp artifacts/switch-sd/build/sd/atmosphere/contents/420000004e584301/exefs.nsp \
+             "$ROOT/SD/atmosphere/contents/420000004e584301/exefs.nsp"
+          cp artifacts/switch-sd/build/sd/atmosphere/contents/420000004e584301/flags/boot2.flag \
+             "$ROOT/SD/atmosphere/contents/420000004e584301/flags/boot2.flag"
+          cp artifacts/switch-sd/libnx-LICENSE.md "$ROOT/licenses/"
+          cp artifacts/switch-sd/libjpeg-turbo-LICENSE.md "$ROOT/licenses/"
+
+          install -m 755 artifacts/host-linux/target/release/nx-connect "$ROOT/Linux/nx-connect"
+          install -m 644 artifacts/host-linux/packaging/70-nx-connect.rules "$ROOT/Linux/70-nx-connect.rules"
+          install -m 755 artifacts/host-windows/nx-connect.exe "$ROOT/Windows/nx-connect.exe"
+          install -m 755 artifacts/host-macos/nx-connect "$ROOT/macOS/nx-connect"
+
+          cp README.md CONTRIBUTING.md LICENSE "$ROOT/"
+          cp docs/usage.md "$ROOT/docs/"
+
+          mkdir -p dist
+          (cd stage && zip -qr "../dist/NX-Connect-${TAG}.zip" NX-Connect)
+          (cd dist && sha256sum "NX-Connect-${TAG}.zip" > SHA256SUMS)
+          ls -lh dist/
+          cat dist/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: dist/*
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          cat > release-notes.md <<EOF
+          **NX Connect ${TAG}** — background Atmosphère sysmodule + CLI/MCP host for Linux, Windows, and macOS (experimental).
+
+          ## Downloads
+
+          - **\`NX-Connect-${TAG}.zip\`** contains \`SD/\` (Switch sysmodule), \`Linux/\` (x86-64, glibc 2.35+), \`Windows/\` (x86-64), and \`macOS/\` (universal Apple Silicon + Intel, untested on hardware).
+          - Verify with \`sha256sum -c SHA256SUMS\`.
+
+          ## Install
+
+          1. Extract \`NX-Connect-${TAG}.zip\` and copy \`SD/atmosphere/contents/420000004e584301\` onto your microSD card while powered off.
+          2. Boot Atmosphère on emuMMC and connect USB-C.
+          3. Run \`nx-connect status\` from your OS folder (Windows USB requires WinUSB via Zadig for \`057e:3000\`; macOS requires \`xattr -d com.apple.quarantine nx-connect\` on first run).
+
+          Full guide: [README](https://github.com/${GITHUB_REPOSITORY}#install) · [Commands](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/docs/usage.md) · [GPL-3.0-only](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/LICENSE)
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "dist/NX-Connect-${TAG}.zip" dist/SHA256SUMS --clobber
+            gh release edit "$TAG" --title "NX Connect ${TAG}" --notes-file release-notes.md
+          else
+            gh release create "$TAG" "dist/NX-Connect-${TAG}.zip" dist/SHA256SUMS \
+              --title "NX Connect ${TAG}" --notes-file release-notes.md --latest
+          fi

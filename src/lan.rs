@@ -221,7 +221,7 @@ pub fn lan_status() -> HostResult<Value> {
 
 fn random_hex_token() -> HostResult<String> {
     let mut raw = [0u8; 32];
-    fs::File::open("/dev/urandom")?.read_exact(&mut raw)?;
+    getrandom::fill(&mut raw).map_err(|e| format!("OS random generator failed: {e}"))?;
     Ok(raw.iter().map(|b| format!("{b:02x}")).collect())
 }
 
