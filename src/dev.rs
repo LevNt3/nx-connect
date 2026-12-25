@@ -48,8 +48,7 @@ pub fn build() -> HostResult<Value> {
     Ok(json!({"build":running(&mut open()?)?}))
 }
 
-pub fn screenshot() -> HostResult<Vec<u8>> {
-    let mut tx = open()?;
+fn screenshot_on(tx: &mut Transfer) -> HostResult<Vec<u8>> {
     let size = u64::from_le_bytes(tx.control(SCREEN, 0, &[])?.try_into()?);
     if !(4..=524288).contains(&size) {
         return Err("invalid capture length".into());
@@ -61,9 +60,189 @@ pub fn screenshot() -> HostResult<Vec<u8>> {
     }
     Ok(jpeg)
 }
-pub fn unlock() -> HostResult<Value> {
-    open()?.control(UNLOCK, 0, &[])?;
-    Ok(json!({"presses":4,"home_verified":false}))
+
+pub fn screenshot() -> HostResult<Vec<u8>> {
+    screenshot_on(&mut open()?)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScreenKind {
+    BootOrBlack,
+    Lock,
+    HomeOrOther,
+}
+
+fn box_stats(
+    rgb: &[u8],
+    w: usize,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+) -> ([f64; 3], [f64; 3], [u8; 3], [u8; 3]) {
+    let mut sum = [0.0f64; 3];
+    let mut sq = [0.0f64; 3];
+    let mut lo = [255u8; 3];
+    let mut hi = [0u8; 3];
+    let mut count = 0.0f64;
+    for y in (y0..y1).step_by(2) {
+        let row = y * w * 3;
+        for x in (x0..x1).step_by(2) {
+            let i = row + x * 3;
+            for c in 0..3 {
+                let v = rgb[i + c];
+                let vf = f64::from(v);
+                sum[c] += vf;
+                sq[c] += vf * vf;
+                lo[c] = lo[c].min(v);
+                hi[c] = hi[c].max(v);
+            }
+            count += 1.0;
+        }
+    }
+    let mut mean = [0.0; 3];
+    let mut sd = [0.0; 3];
+    for c in 0..3 {
+        mean[c] = sum[c] / count;
+        sd[c] = (sq[c] / count - mean[c] * mean[c]).max(0.0).sqrt();
+    }
+    (mean, sd, lo, hi)
+}
+
+fn classify_jpeg(jpeg: &[u8]) -> HostResult<ScreenKind> {
+    let mut dec = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(jpeg));
+    let rgb = dec
+        .decode()
+        .map_err(|e| format!("JPEG decode failed: {e:?}"))?;
+    let info = dec.info().ok_or("missing JPEG dimensions")?;
+    let (w, h) = (usize::from(info.width), usize::from(info.height));
+    if (w, h) != (1280, 720) || rgb.len() < w * h * 3 {
+        return Err(format!("unexpected capture dimensions {w}x{h}").into());
+    }
+
+    // Left news/tile area below top-left system/Ultrahand toasts: pure black on boot logo & sleep.
+    let (_, sd_news, _, _) = box_stats(&rgb, w, 45, 100, 340, 420);
+    let news_sd = sd_news[0].max(sd_news[1]).max(sd_news[2]);
+    if news_sd < 5.0 {
+        return Ok(ScreenKind::BootOrBlack);
+    }
+
+    // Four flat background strips flanking the lock-screen Home circle and "A Start/Continue" prompt.
+    let strips = [
+        box_stats(&rgb, w, 420, 140, 640, 560),
+        box_stats(&rgb, w, 1020, 140, 1240, 560),
+        box_stats(&rgb, w, 420, 610, 640, 680),
+        box_stats(&rgb, w, 1020, 610, 1240, 680),
+    ];
+    let bg_luma: f64 = strips
+        .iter()
+        .map(|(m, _, _, _)| (m[0] + m[1] + m[2]) / 3.0)
+        .sum::<f64>()
+        / 4.0;
+    let max_bg_sd = strips
+        .iter()
+        .flat_map(|(_, sd, _, _)| sd.iter().copied())
+        .fold(0.0f64, f64::max);
+    let max_bg_drift = strips
+        .iter()
+        .flat_map(|(m, _, _, _)| m.iter().map(|v| (v - bg_luma).abs()))
+        .fold(0.0f64, f64::max);
+
+    let (_, _, c_lo, c_hi) = box_stats(&rgb, w, 730, 250, 935, 455);
+    let (_, _, p_lo, p_hi) = box_stats(&rgb, w, 690, 610, 960, 680);
+    let contrast = |lo: [u8; 3], hi: [u8; 3]| -> f64 {
+        lo.into_iter()
+            .chain(hi)
+            .map(|v| (f64::from(v) - bg_luma).abs())
+            .fold(0.0f64, f64::max)
+    };
+
+    if (30.0..=245.0).contains(&bg_luma)
+        && max_bg_sd < 4.0
+        && max_bg_drift < 8.0
+        && contrast(c_lo, c_hi) > 140.0
+        && contrast(p_lo, p_hi) > 140.0
+        && news_sd > 20.0
+    {
+        Ok(ScreenKind::Lock)
+    } else {
+        Ok(ScreenKind::HomeOrOther)
+    }
+}
+
+fn wait_and_unlock(tx: &mut Transfer, timeout: Duration) -> HostResult<Value> {
+    let start = Instant::now();
+    let mut lock_streak = 0u8;
+    let mut home_streak = 0u8;
+    while start.elapsed() < timeout {
+        let jpeg = screenshot_on(tx)?;
+        match classify_jpeg(&jpeg)? {
+            ScreenKind::Lock => {
+                lock_streak += 1;
+                home_streak = 0;
+                if lock_streak >= 2 {
+                    tx.control(UNLOCK, 0, &[])?;
+                    // Poll briefly for HOME transition to finish so we confirm unlock promptly.
+                    let post_start = Instant::now();
+                    while post_start.elapsed() < Duration::from_secs(4) {
+                        std::thread::sleep(Duration::from_millis(250));
+                        let after = screenshot_on(tx)?;
+                        if classify_jpeg(&after)? == ScreenKind::HomeOrOther {
+                            return Ok(json!({
+                                "unlocked": true,
+                                "presses": 4,
+                                "home_verified": true,
+                                "elapsed_ms": start.elapsed().as_millis() as u64
+                            }));
+                        }
+                    }
+                    return Ok(json!({
+                        "unlocked": true,
+                        "presses": 4,
+                        "home_verified": false,
+                        "elapsed_ms": start.elapsed().as_millis() as u64
+                    }));
+                }
+            }
+            ScreenKind::HomeOrOther => {
+                home_streak += 1;
+                lock_streak = 0;
+                if home_streak >= 2 {
+                    return Ok(json!({
+                        "unlocked": false,
+                        "already_unlocked": true,
+                        "home_verified": true,
+                        "elapsed_ms": start.elapsed().as_millis() as u64
+                    }));
+                }
+            }
+            ScreenKind::BootOrBlack => {
+                lock_streak = 0;
+                home_streak = 0;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Err("lock screen not detected before timeout; stopped without sending input".into())
+}
+
+pub fn unlock(wait: bool) -> HostResult<Value> {
+    let start = Instant::now();
+    let deadline = if wait {
+        Duration::from_secs(25)
+    } else {
+        Duration::from_secs(5)
+    };
+    let mut tx = loop {
+        match open() {
+            Ok(tx) => break tx,
+            Err(_) if wait && start.elapsed() < deadline => {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    wait_and_unlock(&mut tx, deadline.saturating_sub(start.elapsed()))
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -608,7 +787,7 @@ fn resolve_reboot_target(cfg: &BootConfig, target: Option<&str>) -> HostResult<R
     })
 }
 
-pub fn reboot(target: Option<&str>) -> HostResult<Value> {
+pub fn reboot(target: Option<&str>, auto_unlock: bool) -> HostResult<Value> {
     let mut tx = open()?;
     let boot_select = tx.usb.status()?["boot_select"] == true;
     let cfg = discover_boot_config(&mut tx)?;
@@ -659,17 +838,28 @@ pub fn reboot(target: Option<&str>) -> HostResult<Value> {
             continue;
         }
         if let Some(ref exp) = expected {
-            if let Ok(id) = open().and_then(|mut t| running(&mut t)) {
-                if id != *exp {
-                    return Err(format!("expected {exp}, running {id}").into());
+            if let Ok(mut t) = open() {
+                if let Ok(id) = running(&mut t) {
+                    if id != *exp {
+                        return Err(format!("expected {exp}, running {id}").into());
+                    }
+                    let unlock_res = if auto_unlock {
+                        Some(wait_and_unlock(&mut t, Duration::from_secs(30))?)
+                    } else {
+                        None
+                    };
+                    let home_verified = unlock_res
+                        .as_ref()
+                        .is_some_and(|v| v["home_verified"] == true);
+                    return Ok(json!({
+                        "reconnected": true,
+                        "running": id,
+                        "requested": plan.label,
+                        "rtc": {"reason": plan.reason, "autoboot_idx": plan.idx, "autoboot_list": plan.list},
+                        "home_verified": home_verified,
+                        "unlock": unlock_res
+                    }));
                 }
-                return Ok(json!({
-                    "reconnected": true,
-                    "running": id,
-                    "requested": plan.label,
-                    "rtc": {"reason": plan.reason, "autoboot_idx": plan.idx, "autoboot_list": plan.list},
-                    "home_verified": false
-                }));
             }
         }
     }
@@ -790,5 +980,34 @@ payload=bootloader/payloads/uefi.bin
 
         assert!(resolve_reboot_target(&cfg, Some("atmosphere")).is_err()); // ambiguous
         assert!(resolve_reboot_target(&cfg, Some("missing")).is_err());
+    }
+
+    #[test]
+    fn classifies_lock_vs_boot_and_home_pixels() {
+        let (w, h) = (1280usize, 720usize);
+        // Pure black -> BootOrBlack.
+        let black = vec![0u8; w * h * 3];
+        let (_, sd_news, _, _) = box_stats(&black, w, 45, 100, 340, 420);
+        assert!(sd_news[0] < 5.0);
+
+        // Synthetic dark-theme lock screen: flat #2d2d2d right, bright center & prompt, textured news.
+        let mut lock = vec![45u8; w * h * 3];
+        for y in 100..420 {
+            for x in 45..340 {
+                let v = if ((x + y) & 16) != 0 { 220 } else { 20 };
+                let i = (y * w + x) * 3;
+                lock[i..i + 3].fill(v);
+            }
+        }
+        for (x, y) in [(830, 350), (800, 640)] {
+            let i = (y * w + x) * 3;
+            lock[i..i + 3].fill(255);
+        }
+        let (m, sd, _, _) = box_stats(&lock, w, 420, 140, 640, 560);
+        assert!((m[0] - 45.0).abs() < 0.1 && sd[0] < 0.1);
+        let (_, _, _, c_hi) = box_stats(&lock, w, 730, 250, 935, 455);
+        assert_eq!(c_hi[0], 255);
+        let (_, sd_n, _, _) = box_stats(&lock, w, 45, 100, 340, 420);
+        assert!(sd_n[0] > 50.0);
     }
 }

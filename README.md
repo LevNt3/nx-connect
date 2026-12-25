@@ -45,9 +45,9 @@ The earlier module cannot replace itself. Upgrade once using the offline steps a
 | `build-id` | `device_build` |
 | `update switch/build/sd/atmosphere/contents/420000004e584301/exefs.nsp` | `device_update` |
 | `boot-entries` | `boot_entries` |
-| `reboot --yes [TARGET]` | `device_reboot` (`target` optional) |
+| `reboot --yes [--no-unlock] [TARGET]` | `device_reboot` (`target`, `unlock` optional) |
 | `screenshot NEW.jpg` | `screenshot` returns a JPEG |
-| `unlock --yes` | `device_unlock` |
+| `unlock --yes [--wait]` | `device_unlock` (`wait` optional) |
 | `input STEP...` | `controller_input` |
 | `detach` | `controller_detach` |
 | `install [--sd\|--nand] FILE` | `game_install` (`confirm: true`) |
@@ -56,8 +56,8 @@ The earlier module cannot replace itself. Upgrade once using the offline steps a
 For MCP set `NX_BUILD` to the trusted package path at server launch. Update, reboot and unlock require `confirm: true`. Close games first. `boot-entries` dynamically parses `/bootloader/hekate_ipl.ini` and `/bootloader/ini/*.ini` (ASCII order, matching Hekate) without modifying defaults. `update` verifies an Atmosphère emuMMC entry exists before staging; `reboot --yes` defaults to that Atmosphère emuMMC entry, or accepts any entry name/ID/`list:idx` (`0:1`, `1:1`, up to index 15 via Mariko RTC), `hekate` (Hekate menu), or `ums` (SD UMS). Non-Atmosphère targets confirm USB disconnect and report `external_os_unverified` until that OS provides evidence.
 
 1. Update with a trusted NX Connect package (up to 256 KiB). The host checks the running build, saves and verifies the old file under `~/.local/state/nx-connect/backups/`, then stages a snapshot. The module checks both hashes and keeps the previous file as `backup-*` beside the live file. The host reads back the replacement. If unchanged, no update is needed.
-2. After successful verification, request reboot. Allow over 120 seconds for the MCP call. The host checks USB disappearance, reconnection and the expected executable ID. This alone cannot establish the active NAND or HOME state.
-3. Inspect a fresh screenshot. Only send the four A presses if the initial lock screen is clearly visible. Skip input on HOME. If the image is unclear or another prompt appears, stop. Verify HOME with another screenshot before testing.
+2. After successful verification, request reboot. Allow over 120 seconds for the MCP call. The host checks USB disappearance, reconnection, and the expected executable ID. On Atmosphère targets it then polls live screenshots locally (decoding JPEGs with `zune-jpeg`, no LLM round-trip), waits for two consecutive frames matching the initial lock screen, sends the four A presses (~1.25 s), and verifies HOME automatically — skipping input if already on HOME or stopping without input on unknown screens. Pass `--no-unlock` (or MCP `unlock: false`) to skip auto-unlock.
+3. For manual wakes, run `unlock --yes` (or `unlock --yes --wait` / MCP `wait: true` to wait up to 25 s for USB + lock screen). Inspect a fresh screenshot before testing if `home_verified` is false.
 
 If an operation times out, inspect the console and installed file before retrying. Power loss between renames or a bad build can leave NX Connect unavailable. Restore the previous `exefs.nsp` via Hekate UMS or an SD reader. There is no automatic crash recovery.
 

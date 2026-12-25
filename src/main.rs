@@ -199,6 +199,16 @@ struct RebootArgs {
     confirm: bool,
     /// Optional boot target: Hekate entry name, ID, list:idx (e.g. "0:1", "1:1"), "hekate", or "ums". Defaults to Atmosphere emuMMC.
     target: Option<String>,
+    /// Automatically detect the initial lock screen and unlock to HOME after an Atmosphere reboot (default true).
+    unlock: Option<bool>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct UnlockArgs {
+    /// Must be true to unlock the console.
+    confirm: bool,
+    /// Wait up to 25s for USB reconnect and the lock screen to appear (default false).
+    wait: Option<bool>,
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -272,7 +282,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Request a one-time Mariko RTC boot to Atmosphere emuMMC (default) or a specified Hekate entry, 'hekate' menu, or 'ums'. Leaves Hekate defaults unchanged. Wait up to 120s for Atmosphere reconnect."
+        description = "Request a one-time Mariko RTC boot to Atmosphere emuMMC (default) or a specified Hekate entry, 'hekate' menu, or 'ums'. Automatically detects the lock screen and unlocks to HOME on Atmosphere unless unlock=false."
     )]
     async fn device_reboot(
         &self,
@@ -281,7 +291,8 @@ impl Server {
         if !args.confirm {
             return Err("restart requires confirm=true".into());
         }
-        tokio::task::spawn_blocking(move || dev::reboot(args.target.as_deref()))
+        let auto_unlock = args.unlock.unwrap_or(true);
+        tokio::task::spawn_blocking(move || dev::reboot(args.target.as_deref(), auto_unlock))
             .await
             .map_err(|e| e.to_string())?
             .map(|v| v.to_string())
@@ -289,13 +300,21 @@ impl Server {
     }
 
     #[tool(
-        description = "Send four A presses only after visually confirming the Switch start screen. Inspect another screenshot for HOME. Never retry blindly."
+        description = "Detect the Switch initial lock screen locally, send four A presses only if confirmed, and verify HOME. Set wait=true to wait up to 25s for wake/boot."
     )]
-    async fn device_unlock(&self, Parameters(args): Parameters<Confirm>) -> Result<String, String> {
+    async fn device_unlock(
+        &self,
+        Parameters(args): Parameters<UnlockArgs>,
+    ) -> Result<String, String> {
         if !args.confirm {
             return Err("unlock requires confirm=true".into());
         }
-        dev_job(dev::unlock).await
+        let wait = args.wait.unwrap_or(false);
+        tokio::task::spawn_blocking(move || dev::unlock(wait))
+            .await
+            .map_err(|e| e.to_string())?
+            .map(|v| v.to_string())
+            .map_err(|e| e.to_string())
     }
 
     #[tool(
@@ -408,7 +427,10 @@ async fn main() -> HostResult<()> {
             let data = dev::screenshot()?;
             std::io::Write::write_all(&mut std::fs::File::create_new(path)?, &data)?;
         }
-        [cmd, yes] if cmd == "unlock" && yes == "--yes" => println!("{}", dev::unlock()?),
+        [cmd, yes] if cmd == "unlock" && yes == "--yes" => println!("{}", dev::unlock(false)?),
+        [cmd, yes, flag] if cmd == "unlock" && yes == "--yes" && flag == "--wait" => {
+            println!("{}", dev::unlock(true)?)
+        }
         [cmd, rest @ ..] if cmd == "input" && !rest.is_empty() => {
             let steps: Vec<_> = rest
                 .iter()
@@ -430,9 +452,18 @@ async fn main() -> HostResult<()> {
         }
         [cmd] if cmd == "titles" => println!("{}", install::list_titles()?),
         [cmd] if cmd == "boot-entries" => println!("{}", dev::boot_entries()?),
-        [cmd, yes] if cmd == "reboot" && yes == "--yes" => println!("{}", dev::reboot(None)?),
+        [cmd, yes] if cmd == "reboot" && yes == "--yes" => println!("{}", dev::reboot(None, true)?),
+        [cmd, yes, flag] if cmd == "reboot" && yes == "--yes" && flag == "--no-unlock" => {
+            println!("{}", dev::reboot(None, false)?)
+        }
         [cmd, yes, target] if cmd == "reboot" && yes == "--yes" => {
-            println!("{}", dev::reboot(Some(target))?)
+            println!("{}", dev::reboot(Some(target), true)?)
+        }
+        [cmd, yes, flag, target] if cmd == "reboot" && yes == "--yes" && flag == "--no-unlock" => {
+            println!("{}", dev::reboot(Some(target), false)?)
+        }
+        [cmd, yes, target, flag] if cmd == "reboot" && yes == "--yes" && flag == "--no-unlock" => {
+            println!("{}", dev::reboot(Some(target), false)?)
         }
         [cmd, path] if cmd == "update" => println!("{}", dev::update(path.as_ref())?),
 
@@ -468,7 +499,7 @@ async fn main() -> HostResult<()> {
         }
         _ => {
             return Err(
-                "usage: nx-connect status | watch | mcp | push LOCAL /SD | pull /SD LOCAL | ls [/SD] | mkdir /SD | mv /FROM /TO | rm --yes /SD | build-id | update EXEFS.NSP | boot-entries | reboot --yes [TARGET] | screenshot NEW.jpg | unlock --yes | input STEP... | detach | install [--sd|--nand] FILE | titles".into(),
+                "usage: nx-connect status | watch | mcp | push LOCAL /SD | pull /SD LOCAL | ls [/SD] | mkdir /SD | mv /FROM /TO | rm --yes /SD | build-id | update EXEFS.NSP | boot-entries | reboot --yes [--no-unlock] [TARGET] | screenshot NEW.jpg | unlock --yes [--wait] | input STEP... | detach | install [--sd|--nand] FILE | titles".into(),
             );
         }
     }

@@ -65,7 +65,7 @@ static Result pad_attach(void) {
             HiddbgHdlsState state = {.battery_level = 4};
             rc = hiddbgSetHdlsState(pad_handle, &state);
             if (R_SUCCEEDED(rc)) {
-                svcSleepThread(450000000);
+                svcSleepThread(350000000);
                 pad_ready = true;
                 return 0;
             }
@@ -134,7 +134,7 @@ static Result tap_four(void) {
     TRY(pad_attach());
     Result rc = 0;
     for (int i = 0; i < 4 && R_SUCCEEDED(rc); ++i)
-        rc = pad_step(HidNpadButton_A, 0, 0, 0, 0, 100, i == 0 ? 650 : 200, true);
+        rc = pad_step(HidNpadButton_A, 0, 0, 0, 0, 60, i == 0 ? 450 : (i == 3 ? 50 : 120), true);
     pad_detach();
     return rc;
 }
