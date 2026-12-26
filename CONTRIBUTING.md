@@ -1,12 +1,12 @@
 # Contributing to NX Connect
 
-[Report an issue](https://github.com/slevyy-dev/nx-connect/issues) or open a pull request against `main`. Documentation fixes and test cases are welcome even if you don’t have a Switch.
+[Report an issue](https://github.com/LevNt3/nx-connect/issues) or open a pull request against `main`. Documentation fixes and test cases are welcome even if you don’t have a Switch.
 
 ## Report a problem
 
 Include the release version, host OS, Switch model, firmware, Atmosphère version, USB or LAN, and the smallest steps that reproduce the problem. Tell us what you expected and what happened. For a failed update or reboot, include the last confirmed build ID and what appeared on the console.
 
-Remove tokens, IP addresses, personal paths and account details. Never upload LAN configs, console keys, tickets, games or NAND dumps. Report security issues through the [private form](https://github.com/slevyy-dev/nx-connect/security/advisories/new), not a public issue.
+Remove tokens, IP addresses, personal paths and account details. Never upload LAN configs, console keys, tickets, games or NAND dumps. Report security issues through the [private form](https://github.com/LevNt3/nx-connect/security/advisories/new), not a public issue.
 
 ## Find the relevant code
 

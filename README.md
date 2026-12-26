@@ -7,7 +7,7 @@ Control a modded Nintendo Switch from Linux, Windows, macOS, or an AI assistant 
 > [!IMPORTANT]
 > **Use a USB-C data cable for now.** Wi-Fi support is experimental and can be unreliable even when both devices are on the same network.
 
-**[Download latest release](https://github.com/slevyy-dev/nx-connect/releases/latest)** · [Command guide](docs/usage.md) · [MCP setup](docs/usage.md#connect-an-ai-assistant) · [Contributing](CONTRIBUTING.md) · [License](LICENSE)
+**[Download latest release](https://github.com/LevNt3/nx-connect/releases/latest)** · [Command guide](docs/usage.md) · [MCP setup](docs/usage.md#connect-an-ai-assistant) · [Contributing](CONTRIBUTING.md) · [License](LICENSE)
 
 **v0.3.1** includes the Switch module and Linux, Windows and macOS builds. Windows and macOS are experimental and untested on hardware.
 
@@ -44,14 +44,14 @@ You don't need Rust or devkitPro unless you [build from source](CONTRIBUTING.md#
 
    Linux and macOS:
    ```sh
-   curl -fsSL https://raw.githubusercontent.com/slevyy-dev/nx-connect/main/install.sh | sh
+   curl -fsSL https://raw.githubusercontent.com/LevNt3/nx-connect/main/install.sh | sh
    ```
    Windows (PowerShell):
    ```powershell
-   irm https://raw.githubusercontent.com/slevyy-dev/nx-connect/main/install.ps1 | iex
+   irm https://raw.githubusercontent.com/LevNt3/nx-connect/main/install.ps1 | iex
    ```
-   Or download the ZIP for your system from [Releases](https://github.com/slevyy-dev/nx-connect/releases/latest) and run the app inside it.
-2. Download [`nx-connect-switch.zip`](https://github.com/slevyy-dev/nx-connect/releases/latest/download/nx-connect-switch.zip) and extract it to the root of your Switch's SD card. If asked, choose **Merge**, not Replace.
+   Or download the ZIP for your system from [Releases](https://github.com/LevNt3/nx-connect/releases/latest) and run the app inside it.
+2. Download [`nx-connect-switch.zip`](https://github.com/LevNt3/nx-connect/releases/latest/download/nx-connect-switch.zip) and extract it to the root of your Switch's SD card. If asked, choose **Merge**, not Replace.
 3. Restart the Switch into Atmosphère and connect it to your computer with a USB-C data cable.
 4. Open a new terminal in any folder and run:
    ```sh
