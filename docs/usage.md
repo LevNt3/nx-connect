@@ -48,6 +48,8 @@ Use the file management build and verify that `status` reports `"file_management
 | `./nx-connect mv /demo /renamed` | `file_move` | `path`, `destination` |
 | `./nx-connect rm --yes /renamed` | `file_delete` | `path`, `confirm: true` |
 
+To overwrite an existing file, run `./nx-connect replace --yes LOCAL /SD` (MCP `file_replace` with `confirm: true`) on a module that reports `"file_replace":true` (Switch V2 only). The old file is saved and verified under `~/.local/state/nx-connect/backups/` first, and the new one is read back afterward. Among the protected paths below, only `/switchroot`, `/EFI` and `/bootloader/ini` accept replacements. If power is lost mid-swap, the old file remains at the SD root as `/nx-connect-<id>.old`.
+
 Listings include names, types and file sizes. Use an absolute SD path without a trailing slash. Moves and renames require a new destination in an existing parent directory. Deletion is permanent and limited to one file or one empty directory. Confirm the exact path before removal. If the USB connection drops, list the parent directories before retrying.
 
 The management commands reject changes to the root and to these paths and their descendants: `/atmosphere`, `/bootloader`, `/emuMMC`, `/Nintendo`, `/switchroot`, `/EFI`, `/payload.bin`, and `/hbmenu.nro`. These name checks help avoid accidents. They do not authenticate the computer. Existing single-file uploads still allow new files in these folders.

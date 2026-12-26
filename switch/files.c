@@ -6,7 +6,7 @@
 #include <string.h>
 #include <strings.h>
 
-enum { PUT = 1, GET, FINISH = 5, ABORT = 6, LIST, NEXT, MKDIR, MOVE, REMOVE };
+enum { PUT = 1, GET, FINISH = 5, ABORT = 6, LIST, NEXT, MKDIR, MOVE, REMOVE, REPLACE = 26 };
 enum { INVALID = 0xff000001, EXISTS, MISMATCH, NO_SPACE, PROTECTED };
 
 u8 io_buf[2][STREAM_CHUNK] __attribute__((aligned(4096)));
@@ -16,7 +16,7 @@ static struct {
     FsFile file;
     FsDir dir;
     bool listing;
-    bool mounted, opened, upload, staged;
+    bool mounted, opened, upload, staged, replace;
     char path[FS_MAX_PATH], temp[FS_MAX_PATH];
     u64 id, size, offset;
     Result io_rc;
@@ -68,6 +68,14 @@ static bool protected_path(const char *path) {
         if (!strncasecmp(path, roots[i], n) && (!path[n] || path[n] == '/')) return true;
     }
     return false;
+}
+
+// Port boot files may be replaced. Anything Atmosphere or Hekate needs to start may not.
+static bool replaceable(const char *path) {
+    static const char *roots[] = {"/switchroot/", "/bootloader/ini/", "/EFI/"};
+    for (size_t i = 0; i < sizeof roots / sizeof *roots; ++i)
+        if (!strncasecmp(path, roots[i], strlen(roots[i]))) return true;
+    return !protected_path(path);
 }
 
 // Five maximum-length names plus type, size and terminator fit in a control reply.
@@ -132,14 +140,20 @@ static Result begin(u8 op, u64 id, u64 size, const u8 *path, u32 len) {
     if (!valid_path(path, len) || size > UINT32_MAX) return INVALID;
     reset();
     tx.id = id;
-    tx.upload = op == PUT;
+    tx.upload = op != GET;
+    tx.replace = op == REPLACE;
     memcpy(tx.path, path, len);
+    if (tx.replace && !replaceable(tx.path)) return PROTECTED;
     sha256ContextCreate(&tx.sha);
     Result rc = mount_sd();
     if (R_FAILED(rc)) return rc;
     if (tx.upload) {
         FsDirEntryType type;
-        if (R_SUCCEEDED(fsFsGetEntryType(&tx.sd, tx.path, &type))) return EXISTS;
+        rc = fsFsGetEntryType(&tx.sd, tx.path, &type);
+        if (tx.replace) {
+            if (R_FAILED(rc)) return rc;
+            if (type != FsDirEntryType_File) return INVALID;
+        } else if (R_SUCCEEDED(rc)) return EXISTS;
         s64 free_space = 0;
         if (R_SUCCEEDED(fsFsGetFreeSpace(&tx.sd, "/", &free_space)) && (u64)free_space < size)
             return NO_SPACE;
@@ -335,7 +349,7 @@ static Result process(u8 *p, u32 *out) {
     }
     if (install_active()) return BUSY;
     if (op >= LIST && op <= REMOVE) return manage(op, id, size, p, len, out);
-    if (op == PUT || op == GET) {
+    if (op == PUT || op == GET || op == REPLACE) {
         Result rc = begin(op, id, size, p + 32, len);
         if (R_FAILED(rc)) return rc;
         memcpy(p + 24, &tx.size, 8);
@@ -355,8 +369,18 @@ static Result process(u8 *p, u32 *out) {
     if (R_FAILED(rc)) return rc;
     fsFileClose(&tx.file);
     tx.opened = false;
+    char old[FS_MAX_PATH] = {0};
+    if (tx.replace) {
+        // Power loss between the renames leaves the old file here, at the SD root.
+        snprintf(old, sizeof old, "/nx-connect-%016llx.old", (unsigned long long)id);
+        rc = fsFsRenameFile(&tx.sd, tx.path, old);
+        if (R_FAILED(rc)) return rc;
+    }
     rc = fsFsRenameFile(&tx.sd, tx.temp, tx.path);
-    if (R_SUCCEEDED(rc)) tx.staged = false;
+    if (R_SUCCEEDED(rc)) {
+        tx.staged = false;
+        if (tx.replace) fsFsDeleteFile(&tx.sd, old);
+    } else if (tx.replace && R_FAILED(fsFsRenameFile(&tx.sd, old, tx.path))) return RESTORE_FAILED;
     return rc;
 }
 
@@ -389,7 +413,7 @@ void file_handle(size_t n) {
     if (R_SUCCEEDED(rc) && op == SCREEN) send_screen();
     if (R_SUCCEEDED(rc) && op == INST_NCA && install_active()) install_stream_nca();
     if (R_SUCCEEDED(rc) && tx.opened && tx.size > 0) {
-        if (op == PUT) stream_upload();
+        if (op == PUT || op == REPLACE) stream_upload();
         else if (op == GET) stream_download();
     }
 }

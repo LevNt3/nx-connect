@@ -3,8 +3,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
-    io::{Read, Write},
-    path::Path,
+    io::{Read, Seek, Write},
+    path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tempfile::NamedTempFile;
@@ -16,6 +16,7 @@ const PUT: u8 = 1;
 const GET: u8 = 2;
 const FINISH: u8 = 5;
 const ABORT: u8 = 6;
+const REPLACE: u8 = 26;
 
 fn build_control(buf: &mut Vec<u8>, id: &[u8; 8], size: u64, op: u8, data: &[u8]) {
     buf.clear();
@@ -115,11 +116,21 @@ impl Transfer {
     pub(crate) fn copy(
         &mut self,
         remote: &str,
-        mut file: File,
+        file: File,
         upload: bool,
         expected_size: u64,
     ) -> HostResult<Value> {
-        let op = if upload { PUT } else { GET };
+        self.stream(if upload { PUT } else { GET }, remote, file, expected_size)
+    }
+
+    fn stream(
+        &mut self,
+        op: u8,
+        remote: &str,
+        mut file: File,
+        expected_size: u64,
+    ) -> HostResult<Value> {
+        let upload = op != GET;
         let size = u64::from_le_bytes(
             self.control(op, expected_size, remote.as_bytes())?
                 .try_into()?,
@@ -259,6 +270,88 @@ pub fn transfer(upload: bool, local: &Path, remote: &str) -> HostResult<Value> {
     result
 }
 
+/// Keep a verified copy of an SD file under its SHA-256 before it is overwritten.
+// shortcut: reads the whole file into memory, switch to streaming if large files need replacing.
+pub(crate) fn save_backup(current: &NamedTempFile, ext: &str) -> HostResult<PathBuf> {
+    let old = std::fs::read(current.path())?;
+    let dir = std::env::home_dir()
+        .ok_or("no home directory for backups")?
+        .join(".local/state/nx-connect/backups");
+    std::fs::create_dir_all(&dir)?;
+    let hash: String = Sha256::digest(&old).iter().map(|b| format!("{b:02x}")).collect();
+    let backup = dir.join(format!("{hash}.{ext}"));
+    if !backup.try_exists()? {
+        let mut tmp = NamedTempFile::new_in(&dir)?;
+        tmp.write_all(&old)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist_noclobber(&backup)?;
+    }
+    if std::fs::read(&backup)? != old {
+        return Err("backup verification failed".into());
+    }
+    Ok(backup)
+}
+
+/// Mirror of the module's rule, so a protected file is refused before it is downloaded.
+fn replaceable(remote: &str) -> bool {
+    let path = remote.to_ascii_lowercase();
+    let under = |root: &str| path == root || path.starts_with(&format!("{root}/"));
+    ["/switchroot", "/bootloader/ini", "/efi"].into_iter().any(under)
+        || !["/atmosphere", "/bootloader", "/emummc", "/nintendo", "/payload.bin", "/hbmenu.nro"]
+            .into_iter()
+            .any(under)
+}
+
+/// Overwrite one existing SD file after backing it up, then read it back.
+pub fn replace(local: &Path, remote: &str) -> HostResult<Value> {
+    validate_path(remote)?;
+    if !replaceable(remote) {
+        return Err("protected SD path".into());
+    }
+    let meta = std::fs::metadata(local)?;
+    if !meta.is_file() || meta.len() > u32::MAX as u64 {
+        return Err("expected a regular file under 4 GiB".into());
+    }
+    // Snapshot the source so a rebuild cannot change it mid-transfer.
+    let new = std::fs::read(local)?;
+    if new.is_empty() {
+        return Err("refusing to replace with an empty file".into());
+    }
+    let mut tx = Transfer::open(true)?;
+    if tx.usb.status()?["file_replace"] != true {
+        return Err("update NX Connect to a build with file replacement first".into());
+    }
+    let current = NamedTempFile::new()?;
+    let old = tx.copy(remote, current.reopen()?, false, 0)?;
+    let backup = save_backup(&current, "bin")?;
+    let mut snapshot = tempfile::tempfile()?;
+    snapshot.write_all(&new)?;
+    snapshot.rewind()?;
+    let swap = || -> HostResult<Value> {
+        let sent = match tx.stream(REPLACE, remote, snapshot, new.len() as u64) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = tx.control(ABORT, 0, &[]);
+                return Err(e);
+            }
+        };
+        let check = NamedTempFile::new()?;
+        if tx.copy(remote, check.reopen()?, false, 0)?["sha256"] != sent["sha256"] {
+            return Err("read-back mismatch".into());
+        }
+        Ok(sent)
+    };
+    // From here a failure can leave either version on the SD card.
+    let sent = swap().map_err(|e| {
+        format!(
+            "{e}. {remote} is unverified, check it before booting. Original saved at {}",
+            backup.display()
+        )
+    })?;
+    Ok(json!({"sd_path":remote,"bytes":new.len(),"sha256":sent["sha256"],
+        "previous_sha256":old["sha256"],"backup":backup}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,6 +389,20 @@ mod tests {
                 .to_string()
                 .contains("absolute SD")
         );
+    }
+
+    #[test]
+    fn replacement_never_targets_boot_critical_files() {
+        for path in [
+            "/atmosphere/package3", "/ATMOSPHERE/x", "/bootloader/hekate_ipl.ini",
+            "/bootloader/sys/nyx.bin", "/payload.bin", "/emuMMC/RAW1/00", "/Nintendo/x",
+        ] {
+            let err = replace(Path::new("unused"), path).unwrap_err();
+            assert_eq!(err.to_string(), "protected SD path", "{path}");
+        }
+        for path in ["/switchroot/w/bl33.bin", "/EFI/BOOT/x.efi", "/bootloader/ini/w.ini", "/a.bin"] {
+            assert!(replaceable(path), "{path}");
+        }
     }
 
     #[test]

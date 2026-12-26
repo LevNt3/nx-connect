@@ -35,7 +35,8 @@ fn decode(request: &[u8; 16], reply: &[u8], transport: &str, address: Option<Str
         "transfer_version":reply[21], "file_management":reply[22]==1,
         "development":reply[23]>=1, "controller":reply[23]>=2, "install":reply[23]>=3,
         "boot_select":reply[23]>=4, "lan_support":reply[23]>=5,
-        "unlock_request":reply[23]>=6, "boot_unlock":reply[23]>=7, "lan_discovery":reply[23]>=8
+        "unlock_request":reply[23]>=6, "boot_unlock":reply[23]>=7, "lan_discovery":reply[23]>=8,
+        "file_replace":reply[23]>=9
     });
     if let Some(addr) = address {
         obj["address"] = json!(addr);
@@ -198,6 +199,16 @@ struct CopyArgs {
     local: String,
     /// Absolute SD path, for example /switch/test.bin.
     remote: String,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct ReplaceArgs {
+    /// File relative to NX_FILES (defaults to ./nx-files).
+    local: String,
+    /// Existing SD file to overwrite, for example /switchroot/winx-iowa/bl33.bin.
+    remote: String,
+    /// Must be true to overwrite the SD file.
+    confirm: bool,
 }
 
 async fn copy_tool(args: CopyArgs, upload: bool) -> Result<String, String> {
@@ -462,6 +473,31 @@ impl Server {
     async fn file_upload(&self, Parameters(args): Parameters<CopyArgs>) -> Result<String, String> {
         copy_tool(args, true).await
     }
+    #[tool(
+        description = "Overwrite one existing SD file. Saves a verified backup on the computer and reads the result back. Atmosphere, Hekate and Nintendo files are rejected."
+    )]
+    async fn file_replace(
+        &self,
+        Parameters(args): Parameters<ReplaceArgs>,
+    ) -> Result<String, String> {
+        if !args.confirm {
+            return Err("replacement requires confirm=true".into());
+        }
+        tokio::task::spawn_blocking(move || -> HostResult<Value> {
+            let root = std::env::var_os("NX_FILES").unwrap_or_else(|| "nx-files".into());
+            let root = std::fs::canonicalize(root)?;
+            let path = root.join(&args.local).canonicalize()?;
+            if !path.starts_with(root) || std::path::Path::new(&args.local).is_absolute() {
+                return Err("outside NX_FILES".into());
+            }
+            files::replace(&path, &args.remote)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map(|v| v.to_string())
+        .map_err(|e| e.to_string())
+    }
+
     #[tool(description = "Download an SD file into NX_FILES without overwriting. Verify SHA-256.")]
     async fn file_download(
         &self,
@@ -551,6 +587,9 @@ async fn main() -> HostResult<()> {
         [cmd, local, remote] if cmd == "push" => {
             println!("{}", files::transfer(true, local.as_ref(), remote)?)
         }
+        [cmd, yes, local, remote] if cmd == "replace" && yes == "--yes" => {
+            println!("{}", files::replace(local.as_ref(), remote)?)
+        }
         [cmd, remote, local] if cmd == "pull" => {
             println!("{}", files::transfer(false, local.as_ref(), remote)?)
         }
@@ -571,7 +610,7 @@ async fn main() -> HostResult<()> {
         }
         _ => {
             return Err(
-                "usage: nx-connect status | watch | mcp | push LOCAL /SD | pull /SD LOCAL | ls [/SD] | mkdir /SD | mv /FROM /TO | rm --yes /SD | build-id | update EXEFS.NSP | boot-entries | reboot --yes [--no-unlock] [TARGET] | screenshot NEW.jpg | unlock --yes [--wait] | input STEP... | detach | install [--sd|--nand] FILE | titles | lan-status | lan-setup CIDR[,CIDR...] [PORT] [SWITCH_IP] | lan-host IP[:PORT]".into(),
+                "usage: nx-connect status | watch | mcp | push LOCAL /SD | replace --yes LOCAL /SD | pull /SD LOCAL | ls [/SD] | mkdir /SD | mv /FROM /TO | rm --yes /SD | build-id | update EXEFS.NSP | boot-entries | reboot --yes [--no-unlock] [TARGET] | screenshot NEW.jpg | unlock --yes [--wait] | input STEP... | detach | install [--sd|--nand] FILE | titles | lan-status | lan-setup CIDR[,CIDR...] [PORT] [SWITCH_IP] | lan-host IP[:PORT]".into(),
             );
         }
     }
@@ -607,6 +646,10 @@ mod tests {
         assert_eq!(s2["boot_unlock"], false);
         reply[23] = 7;
         assert_eq!(decode(req, &reply, "usb", None).unwrap()["boot_unlock"], true);
+        reply[23] = 8;
+        assert_eq!(decode(req, &reply, "usb", None).unwrap()["file_replace"], false);
+        reply[23] = 9;
+        assert_eq!(decode(req, &reply, "usb", None).unwrap()["file_replace"], true);
         reply[21] = 0;
         reply[23] = 0;
         assert!(decode(req, &reply[..23], "usb", None).is_err());

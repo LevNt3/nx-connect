@@ -35,7 +35,7 @@ void fill_status_packet(u8 *buf) {
     }
     buf[21] = 2; // Streamed file transfer support.
     buf[22] = 1; // File management.
-    buf[23] = g_model == SetSysProductModel_Iowa ? 8 : 0;
+    buf[23] = g_model == SetSysProductModel_Iowa ? 9 : 0;
 }
 
 int main(void) {

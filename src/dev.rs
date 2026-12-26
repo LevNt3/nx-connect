@@ -475,22 +475,9 @@ pub fn update(path: &Path) -> HostResult<Value> {
             "identical executable ID but different package. Refusing ambiguous update".into(),
         );
     }
-    let backup_dir = std::env::home_dir()
-        .ok_or("no home directory for backups")?
-        .join(".local/state/nx-connect/backups");
-    fs::create_dir_all(&backup_dir)?;
     let prev = Sha256::digest(&old);
     let next = Sha256::digest(&candidate);
-    let backup = backup_dir.join(format!("{}.nsp", hex(&prev)));
-    if !backup.try_exists()? {
-        let mut tmp = NamedTempFile::new_in(&backup_dir)?;
-        std::io::copy(&mut current.reopen()?, &mut tmp)?;
-        tmp.as_file().sync_all()?;
-        tmp.persist_noclobber(&backup)?;
-    }
-    if fs::read(&backup)? != old {
-        return Err("backup verification failed".into());
-    }
+    let backup = crate::files::save_backup(&current, "nsp")?;
     let tag = u64::from_le_bytes(next[..8].try_into()?);
     let stage = format!("{DIR}/stage-{tag:016x}");
     let mut snapshot = tempfile::tempfile()?;
