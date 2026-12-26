@@ -22,23 +22,16 @@ Control a modded Nintendo Switch from Linux, Windows, macOS, or an AI assistant 
 
 ## Install
 
-1. Download **`NX-Connect-*.zip`** from [Releases](https://github.com/LevNt3/nx-connect/releases/latest) (not the source archive) and extract it.
-2. Back up your microSD card. Power off the console and use a card reader to merge the contents of `SD/` into the card root. Keep existing folders. Check the resulting path:
-   ```text
-   atmosphere/contents/420000004e584301/
-   ├── exefs.nsp        # leave here — do not install as a game
-   └── flags/boot2.flag # tells Atmosphère to start it at boot
+1. Download and extract **`NX-Connect-*.zip`** from [Releases](https://github.com/LevNt3/nx-connect/releases/latest).
+2. Copy the `atmosphere` folder from `SD/` to the root of your Switch's SD card. If asked, choose **Merge**, not Replace.
+3. Restart the Switch into Atmosphère and connect it to your computer with a USB-C data cable.
+4. Open a terminal in the `Linux`, `macOS` or `Windows` folder and run:
+   ```sh
+   ./nx-connect status       # Linux, macOS
+   .\nx-connect.exe status   # Windows
    ```
-3. Boot Atmosphère on emuMMC, connect a USB-C data cable, and run from your OS folder:
-   - **Linux** (`Linux/`):
-     ```sh
-     chmod +x nx-connect
-     ./nx-connect status
-     ```
-   - **Windows** (experimental, `Windows/`): run `.\nx-connect.exe status`. If USB needs WinUSB, use [Zadig](https://zadig.akeo.ie/) only for the NX Connect interface. Verify it disappears when you unplug the console. Other software can share ID `057e:3000`. Replacing the wrong driver can disable another device.
-   - **macOS** (experimental, `macOS/`): run `chmod +x nx-connect`, then `./nx-connect status`. The build is unsigned by a Developer ID and has no Apple notarization. Verify the download before allowing it in System Settings → Privacy & Security.
 
-   Expect `"connected":true`. For a screenshot, run `./nx-connect screenshot home.jpg` (Windows PowerShell uses `.\nx-connect.exe screenshot home.jpg`).
+`"connected":true` means it works. If not, see [Troubleshooting](#troubleshooting).
 
 ## Usage
 
@@ -58,7 +51,7 @@ See [docs/usage.md](docs/usage.md) for the full command list, [MCP setup](docs/u
 
 - **Tested on:** Switch V2 (Mariko / Iowa) running Atmosphère emuMMC + Hekate, firmware 23.6.0.
 - **Host binaries:** Linux x86-64 (glibc 2.35+), Windows x86-64 (WinUSB via Zadig for USB, *untested on hardware*), macOS universal (Apple Silicon + Intel, *untested on hardware*), or [build from source](CONTRIBUTING.md#build-on-linux).
-- **Security:** Experimental sysmodule. Any USB host has full file, input, and reboot control; optional Wi-Fi uses plain HTTP + Bearer token. Only use on trusted machines and a private home LAN. Back up your SD card first.
+- **Security:** Experimental sysmodule. Any USB host has full file, input, and reboot control; optional Wi-Fi uses plain HTTP + Bearer token. Only use on trusted machines and a private home LAN.
 - **Sleep:** Cannot wake a sleeping Switch — press POWER to wake it.
 
 ## Troubleshooting
@@ -68,7 +61,9 @@ See [docs/usage.md](docs/usage.md) for the full command list, [MCP setup](docs/u
   sudo install -m 644 70-nx-connect.rules /etc/udev/rules.d/
   sudo udevadm control --reload-rules
   ```
-- **Shows disconnected:** wake the Switch, close DBI or other USB homebrew, check `lsusb -d 057e:3000`, and verify the SD folder layout above.
+- **Not detected on Windows:** use [Zadig](https://zadig.akeo.ie/) to install WinUSB for the NX Connect interface only. Check that it disappears when you unplug the console, since other software can share ID `057e:3000` and replacing the wrong driver can disable another device.
+- **Blocked on macOS:** the build isn't notarized. Allow it in System Settings → Privacy & Security.
+- **Shows disconnected:** wake the Switch, close DBI or other USB homebrew, and check that `atmosphere/contents/420000004e584301/` on the SD card contains `exefs.nsp` and `flags/boot2.flag`. On Linux, `lsusb -d 057e:3000` shows whether the console is detected.
 - **Update or remove:** to update offline, replace only `exefs.nsp` while Atmosphère is off (or use [remote update](docs/usage.md#updates-and-rebooting)). To uninstall/recover, delete `atmosphere/contents/420000004e584301` from SD (and `config/nx-connect/lan.ini` + `~/.config/nx-connect/lan.json` if Wi-Fi was enabled).
 
 ## License

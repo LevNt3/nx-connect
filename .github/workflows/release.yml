@@ -193,9 +193,11 @@ jobs:
 
           ## Install
 
-          1. Download **NX-Connect-${TAG}.zip** and extract it. Windows and macOS support is experimental.
-          2. Back up your microSD card. With a card reader, copy the contents of **SD/** to the card root while the console is off.
-          3. Boot Atmosphère emuMMC, connect USB-C and follow the [host setup](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/README.md#install).
+          1. Download and extract **NX-Connect-${TAG}.zip**.
+          2. Copy the **atmosphere** folder from **SD/** to the root of your Switch's SD card. If asked, choose **Merge**, not Replace.
+          3. Restart the Switch into Atmosphère, connect USB-C and [check the connection](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/README.md#install).
+
+          Windows and macOS support is experimental.
 
           [Commands](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/docs/usage.md) · [License](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/LICENSE)
 
