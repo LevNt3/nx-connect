@@ -11,6 +11,24 @@ Control a modded Nintendo Switch from Linux, Windows, macOS, or an AI assistant 
 
 **v0.2.0** includes the Switch module and Linux, Windows and macOS builds. Windows and macOS are experimental and untested on hardware.
 
+## Requirements
+
+**Switch**
+
+- **A hackable Switch V2 (Mariko / Iowa).** Tested on firmware 23.6.0. Other models only support file transfers and are untested. New to modding? Follow the [NH Switch Guide](https://switch.hacks.guide/user_guide/getting_started).
+- **[Atmosphère](https://github.com/Atmosphere-NX/Atmosphere/releases/latest)** custom firmware on an [emuMMC](https://switch.hacks.guide/user_guide/all/partitioning_sd).
+- **[Hekate](https://github.com/CTCaer/hekate/releases/latest)** as the bootloader, with an Atmosphère emuMMC entry in `bootloader/hekate_ipl.ini`. Reboots, game installs and remote updates need it.
+
+**Computer**
+
+- **A USB-C data cable.** Charge-only cables won't work.
+- **Linux** x86-64 with glibc 2.35 or newer (Ubuntu 22.04+). Some systems need the included [USB permission rule](#troubleshooting).
+- **Windows** x86-64 (experimental). You may need [Zadig](https://zadig.akeo.ie/) to install the USB driver. See [Troubleshooting](#troubleshooting) first.
+- **macOS** 11 or newer, Apple Silicon or Intel (experimental). No extra software needed.
+- **For AI control (optional),** any app that supports local [MCP](https://modelcontextprotocol.io/) servers. See [MCP setup](docs/usage.md#connect-an-ai-assistant).
+
+You don't need Rust or devkitPro unless you [build from source](CONTRIBUTING.md#build-on-linux).
+
 ## Features
 
 - **File transfers & SD management** — SHA-256 verified uploads/downloads (`push`, `pull`, `ls`, `mkdir`, `mv`, `rm`) without overwriting existing files.
@@ -47,11 +65,10 @@ Control a modded Nintendo Switch from Linux, Windows, macOS, or an AI assistant 
 
 See [docs/usage.md](docs/usage.md) for the full command list, [MCP setup](docs/usage.md#connect-an-ai-assistant), [home Wi-Fi setup](docs/usage.md#optional-home-wi-fi), and remote self-updates.
 
-## Requirements & caveats
+## Caveats
 
-- **Tested on:** Switch V2 (Mariko / Iowa) running Atmosphère emuMMC + Hekate, firmware 23.6.0.
-- **Host binaries:** Linux x86-64 (glibc 2.35+), Windows x86-64 (WinUSB via Zadig for USB, *untested on hardware*), macOS universal (Apple Silicon + Intel, *untested on hardware*), or [build from source](CONTRIBUTING.md#build-on-linux).
 - **Security:** Experimental sysmodule. Any USB host has full file, input, and reboot control; optional Wi-Fi uses plain HTTP + Bearer token. Only use on trusted machines and a private home LAN.
+- **Auto-unlock:** Only recognizes the lock screen with the dark theme.
 - **Sleep:** Cannot wake a sleeping Switch — press POWER to wake it.
 
 ## Troubleshooting
