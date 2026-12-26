@@ -230,17 +230,15 @@ fn wait_and_unlock(tx: &mut Transfer, timeout: Duration) -> HostResult<Value> {
                     }));
                 }
             }
-            ScreenKind::Other => {
-                return Err("unrecognized screen. Inspect a screenshot before input".into());
-            }
-            ScreenKind::BootOrBlack => {
+            // The lock screen is not recognizable until its news pictures have loaded.
+            ScreenKind::Other | ScreenKind::BootOrBlack => {
                 lock_streak = 0;
                 home_streak = 0;
             }
         }
         std::thread::sleep(Duration::from_millis(250));
     }
-    Err("lock screen not detected before timeout; stopped without sending input".into())
+    Err("lock screen not detected before timeout. Nothing was pressed. Check a screenshot. If the console is asleep, run `input HOME` and retry".into())
 }
 
 pub fn unlock(wait: bool) -> HostResult<Value> {
