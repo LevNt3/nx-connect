@@ -14,21 +14,42 @@ Remove tokens, IP addresses, personal paths and account details. Never upload LA
 - `switch/` contains the Atmosphère background service. Check both ends of a protocol change, including older clients and modules.
 - `docs/usage.md` covers commands and recovery. Keep the README focused on first-time setup.
 
-## Build on Linux
+## Build from source
 
-Use Rust with edition 2024 support, a C compiler and Podman. The host builds its own libusb. The Switch build uses devkitA64, libnx and the devkitPro switch-libjpeg-turbo port. This software is based in part on the work of the Independent JPEG Group.
+You can work on the computer app without building the Switch module, and the other way around.
+
+### Computer app
+
+Install the latest stable [Rust](https://rustup.rs/) and a C compiler. The build compiles its own libusb.
+
+| OS | C compiler |
+|---|---|
+| Linux | `sudo apt install build-essential` (Debian, Ubuntu) or `sudo dnf install gcc` (Fedora) |
+| macOS | `xcode-select --install` |
+| Windows | [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with **Desktop development with C++** |
+
+Then run this from the repository folder on any OS:
 
 ```sh
 cargo test --locked
 cargo build --release --locked
-podman pull docker.io/devkitpro/devkita64@sha256:82575ea78651b530b2e232bb3799cfd1fe331514e053d5f724bb4b28191fb79d
-podman run --rm --network=none -v "$PWD/switch:/src:Z" -w /src \
-  docker.io/devkitpro/devkita64@sha256:82575ea78651b530b2e232bb3799cfd1fe331514e053d5f724bb4b28191fb79d make -B
 ```
 
-With a local devkitPro installation and Python 3 use `make -C switch -B` instead. Include both license files from `switch/build/` with the sysmodule.
+The app is `target/release/nx-connect`, or `target\release\nx-connect.exe` on Windows. If it can't access the console over USB, see [Troubleshooting](README.md#troubleshooting).
 
-The Linux executable is `target/release/nx-connect`. The SD card layout is in `switch/build/sd/`. Follow the [installation instructions](README.md#install) to test on hardware.
+### Switch module
+
+Install [Podman](https://podman.io/docs/installation) or [Docker](https://docs.docker.com/get-started/get-docker/). The container includes devkitA64, libnx and the devkitPro switch-libjpeg-turbo port. Run this in a Linux or macOS terminal, or in Windows PowerShell:
+
+```sh
+podman run --rm --platform linux/amd64 --network=none -v "${PWD}/switch:/src" -w /src docker.io/devkitpro/devkita64@sha256:82575ea78651b530b2e232bb3799cfd1fe331514e053d5f724bb4b28191fb79d make -B
+```
+
+- With Docker, replace `podman` with `docker`.
+- On Fedora and other SELinux systems, change `/switch:/src` to `/switch:/src:Z`.
+- With a local devkitPro installation and Python 3, run `make -C switch -B` instead.
+
+The files for the SD card are in `switch/build/sd/`. Follow the [installation instructions](README.md#install) to test on hardware. If you share the module, include both license files from `switch/build/`. This software is based in part on the work of the Independent JPEG Group.
 
 ## Before opening a pull request
 

@@ -27,7 +27,7 @@ Control a modded Nintendo Switch from Linux, Windows, macOS, or an AI assistant 
 - **macOS** 11 or newer, Apple Silicon or Intel (experimental). No extra software needed.
 - **For AI control (optional),** any app that supports local [MCP](https://modelcontextprotocol.io/) servers. See [MCP setup](docs/usage.md#connect-an-ai-assistant).
 
-You don't need Rust or devkitPro unless you [build from source](CONTRIBUTING.md#build-on-linux).
+You don't need Rust or devkitPro unless you [build from source](CONTRIBUTING.md#build-from-source).
 
 ## Features
 
