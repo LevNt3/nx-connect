@@ -1,4 +1,4 @@
-<img src="assets/banner.gif" width="100%" alt="NX Connect commands typed in a terminal move the buttons and stick on a Nintendo Switch, and its System Settings screen changes to match">
+<img src="assets/banner.gif" width="100%" alt="NX Connect commands typed in a terminal move the buttons and stick on a Nintendo Switch, and its System Settings screen changes to match. A reboot command then restarts it to the lock screen">
 
 # NX Connect
 
