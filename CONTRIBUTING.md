@@ -6,7 +6,7 @@
 
 Include the release version, host OS, Switch model, firmware, Atmosphère version, USB or LAN, and the smallest steps that reproduce the problem. Tell us what you expected and what happened. For a failed update or reboot, include the last confirmed build ID and what appeared on the console.
 
-Remove tokens, IP addresses, personal paths and account details. Never upload LAN configs, console keys, tickets, games or NAND dumps. Report security issues privately to the maintainer before posting details.
+Remove tokens, IP addresses, personal paths and account details. Never upload LAN configs, console keys, tickets, games or NAND dumps. Report security issues through the [private form](https://github.com/LevNt3/nx-connect/security/advisories/new), not a public issue.
 
 ## Find the relevant code
 
