@@ -314,15 +314,14 @@ static bool consume_unlock(FsFileSystem *sd) {
     Result rc = fsFileRead(&file, 0, &issued, sizeof issued, 0, &got);
     fsFileClose(&file);
     // Consume before input so a crash cannot replay the request.
-    return R_SUCCEEDED(fsFsDeleteFile(sd, unlock_path)) && R_SUCCEEDED(rc) &&
-           got == sizeof issued && R_SUCCEEDED(now_seconds(&now)) &&
-           now >= issued && now - issued <= 120;
-}
-
-static void boot_unlock(void) {
+    if (R_FAILED(fsFsDeleteFile(sd, unlock_path)) || R_FAILED(rc) || got != sizeof issued) return false;
     // Earlier, a capture can catch the display services half started, and a service
     // that is not registered yet would block service lookups for USB requests too.
     while (!home_started() && unlock_within(30)) svcSleepThread(250000000);
+    return R_SUCCEEDED(now_seconds(&now)) && now >= issued && now - issued <= 120;
+}
+
+static void boot_unlock(void) {
     if (R_FAILED(fsInitialize())) return;
     FsFileSystem sd;
     bool armed = false;
