@@ -2,7 +2,7 @@
 
 [Installation and recovery](../README.md) · [Contributing](../CONTRIBUTING.md)
 
-Open a terminal in the extracted `Linux` folder. Commands below assume the console is awake. For source builds, substitute `target/release/nx-connect` for `./nx-connect`.
+Open a terminal in the extracted folder for your OS. Examples use Linux and macOS shell syntax. In Windows PowerShell, replace `./nx-connect` with `.\nx-connect.exe`. Keep the console awake. For source builds, substitute `target/release/nx-connect` for `./nx-connect`.
 
 ## Connect an AI assistant
 
@@ -69,7 +69,7 @@ For older versions, follow the [offline upgrade steps](../README.md#troubleshoot
 | `install [--sd\|--nand] FILE` | `game_install` (`confirm: true`) |
 | `titles` | `title_list` |
 | `lan-status` | `lan_status` |
-| `lan-setup CIDR [PORT] [IP]` | — (USB only) |
+| `lan-setup CIDR[,CIDR...] [PORT] [IP]` | — (USB only) |
 | `lan-host IP[:PORT]` | — |
 
 For MCP set `NX_BUILD` to the trusted package path at server launch. Update, reboot and unlock require `confirm: true`. Close games first. `boot-entries` dynamically parses `/bootloader/hekate_ipl.ini` and `/bootloader/ini/*.ini` (ASCII order, matching Hekate) without modifying defaults. `update` verifies an Atmosphère emuMMC entry exists before staging; `reboot --yes` defaults to that Atmosphère emuMMC entry, or accepts any entry name/ID/`list:idx` (`0:1`, `1:1`, up to index 15 via Mariko RTC), `hekate` (Hekate menu), or `ums` (SD UMS). Non-Atmosphère targets confirm USB disconnect and report `external_os_unverified` until that OS provides evidence.
@@ -108,18 +108,20 @@ MCP exposes `title_list` and `game_install` (`{"local":"game.nsz","storage":"sd"
 
 ## Optional home Wi-Fi
 
-Use USB to set this up once. Connect both devices to your trusted home network. On Linux, run `ip -4 route` and look for the local subnet next to your Wi-Fi interface (for example, `192.168.1.0/24`). Replace the example subnet and Switch address below with your own. Repeating setup replaces the existing token. Do not forward the port or use this on shared Wi-Fi.
+USB has priority. For Wi-Fi, install matching host and Switch builds and check for `"lan_discovery":true` in `status`. An existing single-subnet setup works with the new module. Older modules need an update over USB.
 
-LAN support is disabled by default until `/config/nx-connect/lan.ini` is configured. When enabled, the sysmodule listens on the configured port only when Wi-Fi has an IP, drops peers outside the configured RFC1918 `allow_cidr`, and requires `Authorization: Bearer <token>` on every request (`GET /status` for quick JSON checks and `POST /session` for framed NX Connect operations). The host always prefers USB when both are available (override with `NX_TRANSPORT=lan` or `NX_TRANSPORT=usb`) and refuses to send the token to non-private IPv4 addresses. Plain HTTP leaves the token visible on the local network; TLS is deferred.
+Connect over USB to enroll up to eight private IPv4 subnets. Use the actual network ranges for your home and hotspot. On Linux, run `ip -4 route` on each network and look for the subnet next to your Wi-Fi interface. The example below replaces the entire list and generates a new token. Include all the networks you want to keep. Setup replaces the SD configuration before saving the computer’s copy. If interrupted, reconnect over USB and run setup again before rebooting.
 
 ```sh
-# While connected over USB (generates a 32-byte random token, writes /config/nx-connect/lan.ini & ~/.config/nx-connect/lan.json):
-./nx-connect lan-setup 192.168.1.0/24
+./nx-connect lan-setup 192.168.1.0/24,10.42.0.0/24
 ./nx-connect reboot --yes
-./nx-connect lan-status            # check listening=true and switch_ip
-./nx-connect lan-host 192.168.1.42 # save Switch IP locally (or set NX_LAN_HOST / NX_LAN_TOKEN)
-NX_TRANSPORT=lan ./nx-connect status
+./nx-connect lan-status
 ```
 
+Connect both devices to the same enrolled Wi-Fi network. Unplug USB and run `./nx-connect status`. Look for `"transport":"lan"`. The CLI and MCP rediscover the console on each connection. Finish transfers before switching networks. Interrupted transfers do not resume.
+
+- **Discovery** uses UDP on the same port as TCP control (default 7331). The host checks a fresh HMAC-SHA256 response tied to the Switch IP before sending the bearer token. If broadcasts are blocked, use `./nx-connect lan-host 192.168.1.42` with the current Switch IP as a direct discovery hint. Both devices must be able to communicate.
+- **Trust** is based on subnet, not Wi-Fi name. Unrelated networks can use the same subnet. Discovery does not encrypt the HTTP session. Use private networks you trust and never forward the port.
+- **Overrides** include `NX_TRANSPORT=usb` and `NX_TRANSPORT=lan`. Setting both `NX_LAN_HOST` and `NX_LAN_TOKEN` bypasses discovery and sends the token directly to that address. Use this only with a verified address.
 
 To turn Wi-Fi control off, remove `/config/nx-connect/lan.ini` from the SD card and restart the console. Remove `~/.config/nx-connect/lan.json` on your computer if you no longer need the credentials. Never include these files in a bug report.

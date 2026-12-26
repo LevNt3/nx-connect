@@ -37,6 +37,12 @@ The Linux executable is `target/release/nx-connect`. The SD card layout is in `s
 3. For hardware tests, use a backed-up emuMMC and keep independent SD access available. Start with `status` and a screenshot. Use disposable files for transfer tests. Verify hashes before rebooting and the running build afterward.
 4. Describe what you tested and what remains unverified. Separate a command acknowledgment from a confirmed outcome. If a connection drops, inspect the device before retrying writes, reboots or controller input.
 
+## Release bundles
+
+Run the Release workflow manually to build a test bundle without publishing. Check the ZIP on each platform before pushing a release tag. The tag must match the package version in `Cargo.toml`, prefixed with `v`. Use a new version for each release.
+
+The source bundle includes the locked Rust dependencies. From its root, run `cargo build --offline --release --locked` with the build tools above. To modify and relink libusb, copy `vendor/libusb1-sys-*` to `libusb1-sys`, edit its `libusb/` sources, then run `cargo build --offline --release --config 'patch.crates-io.libusb1-sys.path="libusb1-sys"'`.
+
 ## License
 
 Submit only work you have permission to share under [GPL-3.0-only](LICENSE). Keep third-party notices with any code you include.

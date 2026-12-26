@@ -35,7 +35,7 @@ fn decode(request: &[u8; 16], reply: &[u8], transport: &str, address: Option<Str
         "transfer_version":reply[21], "file_management":reply[22]==1,
         "development":reply[23]>=1, "controller":reply[23]>=2, "install":reply[23]>=3,
         "boot_select":reply[23]>=4, "lan_support":reply[23]>=5,
-        "unlock_request":reply[23]>=6, "boot_unlock":reply[23]>=7
+        "unlock_request":reply[23]>=6, "boot_unlock":reply[23]>=7, "lan_discovery":reply[23]>=8
     });
     if let Some(addr) = address {
         obj["address"] = json!(addr);
@@ -123,16 +123,11 @@ fn connect() -> HostResult<Option<Usb>> {
             return Ok(None);
         }
     }
-    if let Some((ip, port, token)) = lan::load_config() {
-        match lan::LanLink::connect(ip, port, &token) {
-            Ok(link) => return Ok(Some(Usb::Lan(link))),
-            Err(e) if pref.eq_ignore_ascii_case("lan") => return Err(e),
-            Err(_) => {}
-        }
-    } else if pref.eq_ignore_ascii_case("lan") {
-        return Err("LAN is not configured (run lan-setup or set NX_LAN_HOST and NX_LAN_TOKEN)".into());
+    match lan::connect() {
+        Ok(link) => Ok(Some(Usb::Lan(link))),
+        Err(e) if pref.eq_ignore_ascii_case("lan") => Err(e),
+        Err(_) => Ok(None),
     }
-    Ok(None)
 }
 
 impl Usb {
@@ -576,7 +571,7 @@ async fn main() -> HostResult<()> {
         }
         _ => {
             return Err(
-                "usage: nx-connect status | watch | mcp | push LOCAL /SD | pull /SD LOCAL | ls [/SD] | mkdir /SD | mv /FROM /TO | rm --yes /SD | build-id | update EXEFS.NSP | boot-entries | reboot --yes [--no-unlock] [TARGET] | screenshot NEW.jpg | unlock --yes [--wait] | input STEP... | detach | install [--sd|--nand] FILE | titles | lan-status | lan-setup CIDR [PORT] [SWITCH_IP] | lan-host IP[:PORT]".into(),
+                "usage: nx-connect status | watch | mcp | push LOCAL /SD | pull /SD LOCAL | ls [/SD] | mkdir /SD | mv /FROM /TO | rm --yes /SD | build-id | update EXEFS.NSP | boot-entries | reboot --yes [--no-unlock] [TARGET] | screenshot NEW.jpg | unlock --yes [--wait] | input STEP... | detach | install [--sd|--nand] FILE | titles | lan-status | lan-setup CIDR[,CIDR...] [PORT] [SWITCH_IP] | lan-host IP[:PORT]".into(),
             );
         }
     }

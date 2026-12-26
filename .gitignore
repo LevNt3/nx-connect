@@ -1,3 +1,8 @@
 /target/
 /switch/build/
 /nx-files/
+lan.ini
+lan.json
+prod.keys
+title.keys
+.env

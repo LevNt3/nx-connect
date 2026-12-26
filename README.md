@@ -4,7 +4,12 @@
 
 Control a modded Nintendo Switch from Linux, Windows, macOS, or an AI assistant (MCP) over USB or home Wi-Fi — no DBI, no Hekate UMS, no app to open on the Switch.
 
+> [!IMPORTANT]
+> **Use a USB-C data cable for now.** Wi-Fi support is experimental and can be unreliable even when both devices are on the same network.
+
 **[Download latest release](https://github.com/LevNt3/nx-connect/releases/latest)** · [Command guide](docs/usage.md) · [MCP setup](docs/usage.md#connect-an-ai-assistant) · [Contributing](CONTRIBUTING.md) · [License](LICENSE)
+
+**v0.1.0** includes Linux x86-64 (glibc 2.38+) and the Switch module. Windows, macOS and automatic Wi-Fi discovery are in development. For v0.1.0, use the [matching guide](https://github.com/LevNt3/nx-connect/blob/v0.1.0/docs/usage.md).
 
 ## Features
 
@@ -12,13 +17,13 @@ Control a modded Nintendo Switch from Linux, Windows, macOS, or an AI assistant 
 - **Game installation** — Stream-install NSP, NSZ, XCI, and XCZ packages over USB (host-side NSZ decompression, no `prod.keys` needed) and list installed titles.
 - **Screenshots & virtual controller** — Capture 720p JPEG screenshots and send Pro Controller button/stick sequences.
 - **Hekate boot control** — Discover `hekate_ipl.ini` / `bootloader/ini/*.ini` entries, trigger one-time reboots, and auto-unlock Atmosphère emuMMC on boot.
-- **USB-first + optional Wi-Fi** — Works offline over USB; optional home LAN mode (shared Bearer token, RFC1918 subnet filter, disabled by default).
+- **USB-first + optional Wi-Fi** — Works offline over USB; [automatic discovery on trusted home and hotspot subnets](docs/usage.md#optional-home-wi-fi) is optional and disabled by default.
 - **CLI & MCP** — One Rust binary exposes the same tools to your terminal and local MCP clients.
 
 ## Install
 
 1. Download **`NX-Connect-*.zip`** from [Releases](https://github.com/LevNt3/nx-connect/releases/latest) (not the source archive) and extract it.
-2. With your Switch powered off, copy `SD/atmosphere/contents/420000004e584301` onto your microSD card (via card reader or Hekate UMS):
+2. Back up your microSD card. Power off the console and use a card reader to merge the contents of `SD/` into the card root. Keep existing folders. Check the resulting path:
    ```text
    atmosphere/contents/420000004e584301/
    ├── exefs.nsp        # leave here — do not install as a game
@@ -29,12 +34,11 @@ Control a modded Nintendo Switch from Linux, Windows, macOS, or an AI assistant 
      ```sh
      chmod +x nx-connect
      ./nx-connect status
-     ./nx-connect screenshot home.jpg
      ```
-   - **Windows** (`Windows/`): install the **WinUSB** driver for `057e:3000` with [Zadig](https://zadig.akeo.ie/) (same as DBI/Awoo; not needed for Wi-Fi), then run `.\nx-connect.exe status`.
-   - **macOS** (`macOS/`, universal Apple Silicon + Intel — *experimental, untested on hardware*): run `xattr -d com.apple.quarantine nx-connect && chmod +x nx-connect`, then `./nx-connect status`.
+   - **Windows** (experimental, `Windows/`): run `.\nx-connect.exe status`. If USB needs WinUSB, use [Zadig](https://zadig.akeo.ie/) only for the NX Connect interface. Verify it disappears when you unplug the console. Other software can share ID `057e:3000`. Replacing the wrong driver can disable another device.
+   - **macOS** (experimental, `macOS/`): run `chmod +x nx-connect`, then `./nx-connect status`. The build is unsigned by a Developer ID and has no Apple notarization. Verify the download before allowing it in System Settings → Privacy & Security.
 
-   Expect `"connected":true` and a `home.jpg` capture of your Switch screen.
+   Expect `"connected":true`. For a screenshot, run `./nx-connect screenshot home.jpg` (Windows PowerShell uses `.\nx-connect.exe screenshot home.jpg`).
 
 ## Usage
 

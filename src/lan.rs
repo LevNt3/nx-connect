@@ -2,21 +2,23 @@ use crate::{
     HostResult,
     files::{Action, Transfer},
 };
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::Sha256;
 use std::{
     fs,
     io::{Read, Write},
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket},
     path::PathBuf,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tempfile::NamedTempFile;
 
 const LAN_INFO: u8 = 24;
 const DEFAULT_PORT: u16 = 7331;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct LanConfig {
     pub host: Option<String>,
     pub port: u16,
@@ -38,7 +40,7 @@ pub fn is_allowed_host_ip(ip: Ipv4Addr) -> bool {
     is_rfc1918(ip) || ip.is_loopback()
 }
 
-pub fn validate_rfc1918_cidr(cidr: &str) -> HostResult<String> {
+fn parse_subnet(cidr: &str) -> HostResult<Subnet> {
     let (ip_s, pfx_s) = cidr
         .trim()
         .split_once('/')
@@ -58,7 +60,7 @@ pub fn validate_rfc1918_cidr(cidr: &str) -> HostResult<String> {
     if !is_rfc1918(Ipv4Addr::from(net)) || !is_rfc1918(Ipv4Addr::from(bcast)) {
         return Err("allow_cidr must stay strictly inside RFC1918 private LAN space".into());
     }
-    Ok(format!("{}/{prefix}", Ipv4Addr::from(net)))
+    Ok(Subnet { net, mask })
 }
 
 fn parse_host_port(spec: &str, default_port: u16) -> HostResult<(Ipv4Addr, u16)> {
@@ -78,22 +80,132 @@ fn parse_host_port(spec: &str, default_port: u16) -> HostResult<(Ipv4Addr, u16)>
     Ok((ip, p))
 }
 
-pub fn load_config() -> Option<(Ipv4Addr, u16, String)> {
-    if let (Ok(host), Ok(token)) = (std::env::var("NX_LAN_HOST"), std::env::var("NX_LAN_TOKEN")) {
-        if token.len() >= 16 {
-            if let Ok((ip, port)) = parse_host_port(&host, DEFAULT_PORT) {
-                return Some((ip, port, token));
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Subnet {
+    net: u32,
+    mask: u32,
+}
+
+impl std::fmt::Display for Subnet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", Ipv4Addr::from(self.net), self.mask.count_ones())
+    }
+}
+
+impl Subnet {
+    fn contains(self, ip: Ipv4Addr) -> bool {
+        u32::from(ip) & self.mask == self.net
+    }
+
+    fn broadcast(self) -> Ipv4Addr {
+        (self.net | !self.mask).into()
+    }
+}
+
+fn profiles(value: &str) -> HostResult<Vec<Subnet>> {
+    let mut list = Vec::new();
+    for cidr in value.split(',') {
+        let subnet = parse_subnet(cidr)?;
+        if !list.contains(&subnet) {
+            list.push(subnet);
+        }
+        if list.len() > 8 {
+            return Err("at most eight trusted subnets".into());
+        }
+    }
+    Ok(list)
+}
+
+fn valid_reply(token: &str, probe: &[u8; 24], ip: Ipv4Addr, reply: &[u8]) -> bool {
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(token.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(probe);
+    mac.update(&ip.octets());
+    mac.verify_slice(reply).is_ok()
+}
+
+fn discover(cfg: &LanConfig) -> HostResult<Ipv4Addr> {
+    let mut probe = *b"NXFIND01................";
+    getrandom::fill(&mut probe[8..]).map_err(|e| format!("OS random generator failed: {e}"))?;
+    let hint = cfg.host.as_ref().and_then(|s| s.parse::<Ipv4Addr>().ok());
+    for subnet in profiles(&cfg.allow_cidr)? {
+        // UDP connect selects a local route without transmitting the token or a packet.
+        let route = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        route.set_broadcast(true)?;
+        if route.connect((subnet.broadcast(), cfg.port)).is_err() {
+            continue;
+        }
+        let SocketAddr::V4(local) = route.local_addr()? else {
+            continue;
+        };
+        if !subnet.contains(*local.ip()) {
+            continue;
+        }
+        let sock = UdpSocket::bind((*local.ip(), 0))?;
+        sock.set_broadcast(true)?;
+        sock.set_ttl(1)?;
+        for _ in 0..2 {
+            if let Some(ip) = hint.filter(|ip| subnet.contains(*ip)) {
+                let _ = sock.send_to(&probe, (ip, cfg.port));
+            }
+            if sock
+                .send_to(&probe, (subnet.broadcast(), cfg.port))
+                .is_err()
+                && !hint.is_some_and(|ip| subnet.contains(ip))
+            {
+                break;
+            }
+            let deadline = Instant::now() + Duration::from_millis(650);
+            let mut reply = [0; 33];
+            while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                sock.set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
+                match sock.recv_from(&mut reply) {
+                    Ok((32, SocketAddr::V4(peer)))
+                        if peer.port() == cfg.port && subnet.contains(*peer.ip()) =>
+                    {
+                        if valid_reply(&cfg.token, &probe, *peer.ip(), &reply[..32]) {
+                            return Ok(*peer.ip());
+                        }
+                    }
+                    Ok(_) => continue,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        break;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
             }
         }
     }
-    let path = config_path().ok()?;
-    let cfg: LanConfig = serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
-    let host = cfg.host?;
-    if cfg.token.len() < 16 {
-        return None;
+    Err(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "no verified Switch on a trusted subnet",
+    )
+    .into())
+}
+
+fn config() -> HostResult<LanConfig> {
+    let cfg: LanConfig = serde_json::from_slice(&fs::read(config_path()?)?)?;
+    if cfg.port < 1024 || cfg.token.len() < 16 || cfg.token.contains(['\r', '\n']) {
+        return Err("invalid LAN configuration".into());
     }
-    let (ip, port) = parse_host_port(&host, cfg.port).ok()?;
-    Some((ip, port, cfg.token))
+    Ok(cfg)
+}
+
+pub(crate) fn connect() -> HostResult<LanLink> {
+    if let (Ok(host), Ok(token)) = (std::env::var("NX_LAN_HOST"), std::env::var("NX_LAN_TOKEN")) {
+        let (ip, port) = parse_host_port(&host, DEFAULT_PORT)?;
+        if token.len() < 16 || token.contains(['\r', '\n']) {
+            return Err("invalid LAN token".into());
+        }
+        return LanLink::connect(ip, port, &token);
+    }
+    let cfg = config()?;
+    LanLink::connect(discover(&cfg)?, cfg.port, &cfg.token)
 }
 
 fn save_config(cfg: &LanConfig) -> HostResult<PathBuf> {
@@ -171,7 +283,12 @@ impl LanLink {
         Ok(())
     }
 
-    pub(crate) fn exchange(&self, req: &[u8], reply: &mut [u8], timeout: Duration) -> HostResult<usize> {
+    pub(crate) fn exchange(
+        &self,
+        req: &[u8],
+        reply: &mut [u8],
+        timeout: Duration,
+    ) -> HostResult<usize> {
         let len = u32::try_from(req.len())?;
         self.send(&len.to_le_bytes(), timeout)?;
         self.send(req, timeout)?;
@@ -203,7 +320,10 @@ fn query_lan_info(tx: &mut Transfer) -> HostResult<Value> {
     } else {
         Some(Ipv4Addr::from(ip_bytes).to_string())
     };
-    let configured = load_config().map(|(h, p, _)| format!("{h}:{p}"));
+    let cfg = config().ok();
+    let configured = cfg
+        .as_ref()
+        .and_then(|c| c.host.as_ref().map(|h| format!("{h}:{}", c.port)));
     Ok(json!({
         "transport": tx.usb.transport_name(),
         "enabled": enabled,
@@ -211,6 +331,7 @@ fn query_lan_info(tx: &mut Transfer) -> HostResult<Value> {
         "port": port,
         "switch_ip": ip,
         "host_configured": configured,
+        "trusted_subnets": cfg.map(|c| c.allow_cidr.split(',').map(str::to_string).collect::<Vec<_>>()),
     }))
 }
 
@@ -226,7 +347,12 @@ fn random_hex_token() -> HostResult<String> {
 }
 
 pub fn lan_setup(cidr: &str, port: u16, host_ip: Option<&str>) -> HostResult<Value> {
-    let clean_cidr = validate_rfc1918_cidr(cidr)?;
+    let subnets = profiles(cidr)?;
+    if subnets.iter().any(|net| net.mask.count_ones() > 30) {
+        return Err("use a LAN subnet with room for both devices (prefix /30 or shorter)".into());
+    }
+    let names: Vec<_> = subnets.iter().map(ToString::to_string).collect();
+    let clean_cidr = names.join(",");
     if port < 1024 {
         return Err("LAN port must be in 1024..=65535".into());
     }
@@ -242,11 +368,17 @@ pub fn lan_setup(cidr: &str, port: u16, host_ip: Option<&str>) -> HostResult<Val
     if tx.usb.transport_name() != "usb" {
         return Err("run lan-setup while connected over USB".into());
     }
+    if tx.usb.status()?["lan_discovery"] != true {
+        return Err("update the Switch module over USB before configuring discovery".into());
+    }
     let info = query_lan_info(&mut tx)?;
     let switch_ip = host_override.or_else(|| info["switch_ip"].as_str().map(str::to_string));
 
     let token = random_hex_token()?;
-    let ini = format!("enabled=1\nport={port}\ntoken={token}\nallow_cidr={clean_cidr}\n");
+    let mut ini = format!("enabled=1\nport={port}\ntoken={token}\n");
+    for name in names {
+        ini.push_str(&format!("allow_cidr={name}\n"));
+    }
     let mut tmp = NamedTempFile::new()?;
     tmp.write_all(ini.as_bytes())?;
     tmp.as_file().sync_all()?;
@@ -255,7 +387,12 @@ pub fn lan_setup(cidr: &str, port: u16, host_ip: Option<&str>) -> HostResult<Val
     let _ = tx.control(Action::Mkdir as u8, 0, b"/config");
     let _ = tx.control(Action::Mkdir as u8, 0, b"/config/nx-connect");
     let _ = tx.control(Action::Remove as u8, 0, b"/config/nx-connect/lan.ini");
-    tx.copy("/config/nx-connect/lan.ini", tmp.reopen()?, true, ini.len() as u64)?;
+    tx.copy(
+        "/config/nx-connect/lan.ini",
+        tmp.reopen()?,
+        true,
+        ini.len() as u64,
+    )?;
 
     let cfg_path = save_config(&LanConfig {
         host: switch_ip.clone(),
@@ -292,12 +429,21 @@ mod tests {
 
     #[test]
     fn enforces_private_rfc1918_only() {
-        assert_eq!(validate_rfc1918_cidr("192.168.1.42/24").unwrap(), "192.168.1.0/24");
-        assert_eq!(validate_rfc1918_cidr("10.0.0.1/8").unwrap(), "10.0.0.0/8");
-        assert_eq!(validate_rfc1918_cidr("172.16.5.0/24").unwrap(), "172.16.5.0/24");
-        assert!(validate_rfc1918_cidr("8.8.8.0/24").is_err());
-        assert!(validate_rfc1918_cidr("172.32.0.0/24").is_err());
-        assert!(validate_rfc1918_cidr("192.168.0.0/15").is_err()); // spills outside 192.168/16
+        assert_eq!(
+            parse_subnet("192.168.1.42/24").unwrap().to_string(),
+            "192.168.1.0/24"
+        );
+        assert_eq!(
+            parse_subnet("10.0.0.1/8").unwrap().to_string(),
+            "10.0.0.0/8"
+        );
+        assert_eq!(
+            parse_subnet("172.16.5.0/24").unwrap().to_string(),
+            "172.16.5.0/24"
+        );
+        assert!(parse_subnet("8.8.8.0/24").is_err());
+        assert!(parse_subnet("172.32.0.0/24").is_err());
+        assert!(parse_subnet("192.168.0.0/15").is_err()); // spills outside 192.168/16
         assert!(parse_host_port("1.1.1.1:7331", 7331).is_err());
         assert!(parse_host_port("example.com:7331", 7331).is_err());
         assert!(parse_host_port("192.168.1.50:80", 7331).is_err());
@@ -308,10 +454,41 @@ mod tests {
     }
 
     #[test]
+    fn trusted_profiles_are_bounded_and_normalized() {
+        let nets = profiles("10.1.2.3/24,192.168.5.0/24,10.1.2.0/24").unwrap();
+        assert_eq!(nets.len(), 2);
+        assert!(nets[0].contains(Ipv4Addr::new(10, 1, 2, 9)));
+        assert!(!nets[0].contains(Ipv4Addr::new(192, 168, 5, 9)));
+        assert_eq!(nets[1].broadcast(), Ipv4Addr::new(192, 168, 5, 255));
+        assert!(profiles("10.1.2.0/24,8.8.8.0/24").is_err());
+        assert!(profiles("10.1.2.0/24,").is_err());
+        let many = (1..=9)
+            .map(|i| format!("10.0.{i}.0/24"))
+            .collect::<Vec<_>>();
+        assert!(profiles(&many.join(",")).is_err());
+    }
+
+    #[test]
+    fn discovery_requires_the_expected_token_nonce_and_address() {
+        let token = "test-key-not-a-credential";
+        let ip = Ipv4Addr::new(192, 168, 1, 7);
+        let mut probe = *b"NXFIND010123456789abcdef";
+        let mut mac = Hmac::<Sha256>::new_from_slice(token.as_bytes()).unwrap();
+        mac.update(&probe);
+        mac.update(&ip.octets());
+        let reply = mac.finalize().into_bytes();
+        assert!(valid_reply(token, &probe, ip, &reply));
+        assert!(!valid_reply("wrong", &probe, ip, &reply));
+        assert!(!valid_reply(token, &probe, Ipv4Addr::LOCALHOST, &reply));
+        probe[9] ^= 1;
+        assert!(!valid_reply(token, &probe, ip, &reply));
+    }
+
+    #[test]
     fn lan_session_auth_and_framed_status_roundtrip() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let token = "0123456789abcdef0123456789abcdef";
+        let token = "test-key-not-a-credential";
 
         let server = std::thread::spawn(move || {
             for _ in 0..2 {
@@ -352,7 +529,9 @@ mod tests {
         let link = LanLink::connect(Ipv4Addr::LOCALHOST, port, token).unwrap();
         let req = *b"NXSTAT01test1234";
         let mut rep = [0u8; 64];
-        let n = link.exchange(&req, &mut rep, Duration::from_secs(2)).unwrap();
+        let n = link
+            .exchange(&req, &mut rep, Duration::from_secs(2))
+            .unwrap();
         assert_eq!(n, 24);
         assert_eq!(&rep[..16], &req);
         assert_eq!(rep[20], 99);

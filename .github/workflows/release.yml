@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -17,7 +17,9 @@ jobs:
   switch:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Build Switch sysmodule & audit SVCs
         run: |
           docker run --rm --network=none -v "$PWD/switch:/src" -w /src "$DEVKITA64_IMAGE" sh -c '
@@ -32,12 +34,12 @@ jobs:
           allowed = {int(v, 16) for c in npdm["kernel_capabilities"] if c["type"] == "syscalls" for v in c["value"].values()}
           used = {int(m, 16) for m in re.findall(r"\bsvc\s+#0x([0-9a-fA-F]+)", Path("switch/build/disasm.txt").read_text())}
           missing = used - allowed
-          assert not missing, f"Missing SVCs in npdm.json: {[hex(x) for x in missing]}"
+          assert used and not missing, f"Missing SVCs in npdm.json: {[hex(x) for x in missing]}"
           nsp = Path("switch/build/sd/atmosphere/contents/420000004e584301/exefs.nsp").read_bytes()
           assert nsp.startswith(b"PFS0") and 512 <= len(nsp) <= 524288, len(nsp)
           print(f"Switch NSP OK: {len(nsp)} bytes, build_id={nsp[160:180].hex()}")
           PY
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: switch-sd
           path: |
@@ -49,13 +51,15 @@ jobs:
   host-linux:
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Install libudev-dev
         run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config
-      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup default stable
       - run: cargo test --locked
       - run: cargo build --release --locked
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: host-linux
           path: |
@@ -65,11 +69,13 @@ jobs:
   host-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: rustup default stable
       - run: cargo test --locked
       - run: cargo build --release --locked
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: host-windows
           path: target/release/nx-connect.exe
@@ -79,23 +85,36 @@ jobs:
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          persist-credentials: false
+      - run: rustup default stable
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - run: cargo test --locked
       - run: cargo build --release --locked --target aarch64-apple-darwin
       - run: cargo build --release --locked --target x86_64-apple-darwin
       - name: Create universal macOS binary
         run: |
-          mkdir -p dist-macos
+          cp assets/icon.svg "$ROOT/assets/"
+          mkdir -p dist
+          SOURCE="NX-Connect-${TAG}-source"
+          mkdir -p "$SOURCE/.cargo"
+          git archive HEAD | tar -x -C "$SOURCE"
+          (cd "$SOURCE" && cargo vendor --locked --versioned-dirs vendor > .cargo/config.toml)
+          tar -czf "dist/$SOURCE.tar.gz" "$SOURCE"
+          mkdir -p "$ROOT/licenses"
+          cd "$SOURCE/vendor"
+          find . -type f \( -iname 'license*' -o -iname 'copying*' -o -iname 'notice*' \) \
+            -exec cp --parents -t "../../$ROOT/licenses/" {} +
+          cd ../..
+          test -s "$ROOT"/licenses/libusb1-sys-*/libusb/COPYING-macos
           lipo -create \
             target/aarch64-apple-darwin/release/nx-connect \
             target/x86_64-apple-darwin/release/nx-connect \
             -output dist-macos/nx-connect
           chmod +x dist-macos/nx-connect
           lipo -info dist-macos/nx-connect
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: host-macos
           path: dist-macos/nx-connect
@@ -104,8 +123,10 @@ jobs:
     needs: [switch, host-linux, host-windows, host-macos]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
       - name: Package release ZIP and checksums
@@ -115,18 +136,21 @@ jobs:
           if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
             TAG="dev-${GITHUB_SHA::7}"
           fi
-          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          if [[ "$TAG" != dev-* ]]; then
+            VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+            [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$TAG" == "v$VERSION" ]]
+          fi
 
           ROOT="stage/NX-Connect"
           mkdir -p "$ROOT/SD/atmosphere/contents/420000004e584301/flags" \
-                   "$ROOT/Linux" "$ROOT/Windows" "$ROOT/macOS" "$ROOT/docs" "$ROOT/licenses"
+                   "$ROOT/Linux" "$ROOT/Windows" "$ROOT/macOS" "$ROOT/docs" "$ROOT/switch" "$ROOT/assets"
 
           cp artifacts/switch-sd/build/sd/atmosphere/contents/420000004e584301/exefs.nsp \
              "$ROOT/SD/atmosphere/contents/420000004e584301/exefs.nsp"
           cp artifacts/switch-sd/build/sd/atmosphere/contents/420000004e584301/flags/boot2.flag \
              "$ROOT/SD/atmosphere/contents/420000004e584301/flags/boot2.flag"
-          cp artifacts/switch-sd/libnx-LICENSE.md "$ROOT/licenses/"
-          cp artifacts/switch-sd/libjpeg-turbo-LICENSE.md "$ROOT/licenses/"
+          cp artifacts/switch-sd/libnx-LICENSE.md "$ROOT/switch/"
+          cp artifacts/switch-sd/libjpeg-turbo-LICENSE.md "$ROOT/switch/"
 
           install -m 755 artifacts/host-linux/target/release/nx-connect "$ROOT/Linux/nx-connect"
           install -m 644 artifacts/host-linux/packaging/70-nx-connect.rules "$ROOT/Linux/70-nx-connect.rules"
@@ -136,41 +160,58 @@ jobs:
           cp README.md CONTRIBUTING.md LICENSE "$ROOT/"
           cp docs/usage.md "$ROOT/docs/"
 
+          cp assets/icon.svg "$ROOT/assets/"
           mkdir -p dist
+          SOURCE="NX-Connect-${TAG}-source"
+          mkdir -p "$SOURCE/.cargo"
+          git archive HEAD | tar -x -C "$SOURCE"
+          (cd "$SOURCE" && cargo vendor --locked --versioned-dirs vendor > .cargo/config.toml)
+          tar -czf "dist/$SOURCE.tar.gz" "$SOURCE"
+          mkdir -p "$ROOT/licenses"
+          cd "$SOURCE/vendor"
+          find . -type f \( -iname 'license*' -o -iname 'copying*' -o -iname 'notice*' \) \
+            -exec cp --parents -t "../../$ROOT/licenses/" {} +
+          cd ../..
+          test -s "$ROOT"/licenses/libusb1-sys-*/libusb/COPYING
           (cd stage && zip -qr "../dist/NX-Connect-${TAG}.zip" NX-Connect)
-          (cd dist && sha256sum "NX-Connect-${TAG}.zip" > SHA256SUMS)
+          (cd dist && sha256sum "NX-Connect-${TAG}.zip" "$SOURCE.tar.gz" > SHA256SUMS)
           ls -lh dist/
           cat dist/SHA256SUMS
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-bundle
           path: dist/*
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-bundle
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -eu
+          TAG="$GITHUB_REF_NAME"
+          sha256sum -c SHA256SUMS
           cat > release-notes.md <<EOF
-          **NX Connect ${TAG}** — background Atmosphère sysmodule + CLI/MCP host for Linux, Windows, and macOS (experimental).
-
-          ## Downloads
-
-          - **\`NX-Connect-${TAG}.zip\`** contains \`SD/\` (Switch sysmodule), \`Linux/\` (x86-64, glibc 2.35+), \`Windows/\` (x86-64), and \`macOS/\` (universal Apple Silicon + Intel, untested on hardware).
-          - Verify with \`sha256sum -c SHA256SUMS\`.
+          Control a modded Switch over USB or private Wi-Fi from Linux, Windows or macOS.
 
           ## Install
 
-          1. Extract \`NX-Connect-${TAG}.zip\` and copy \`SD/atmosphere/contents/420000004e584301\` onto your microSD card while powered off.
-          2. Boot Atmosphère on emuMMC and connect USB-C.
-          3. Run \`nx-connect status\` from your OS folder (Windows USB requires WinUSB via Zadig for \`057e:3000\`; macOS requires \`xattr -d com.apple.quarantine nx-connect\` on first run).
+          1. Download **NX-Connect-${TAG}.zip** and extract it. Windows and macOS support is experimental.
+          2. Back up your microSD card. With a card reader, copy the contents of **SD/** to the card root while the console is off.
+          3. Boot Atmosphère emuMMC, connect USB-C and follow the [host setup](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/README.md#install).
 
-          Full guide: [README](https://github.com/${GITHUB_REPOSITORY}#install) · [Commands](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/docs/usage.md) · [GPL-3.0-only](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/LICENSE)
+          [Commands](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/docs/usage.md) · [License](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/LICENSE)
+
+          SHA256SUMS covers the ZIP and the source bundle with Rust dependencies.
           EOF
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "dist/NX-Connect-${TAG}.zip" dist/SHA256SUMS --clobber
-            gh release edit "$TAG" --title "NX Connect ${TAG}" --notes-file release-notes.md
-          else
-            gh release create "$TAG" "dist/NX-Connect-${TAG}.zip" dist/SHA256SUMS \
-              --title "NX Connect ${TAG}" --notes-file release-notes.md --latest
-          fi
+          gh release create "$TAG" --verify-tag "NX-Connect-${TAG}.zip" "NX-Connect-${TAG}-source.tar.gz" SHA256SUMS \
+            --title "NX Connect ${TAG}" --notes-file release-notes.md

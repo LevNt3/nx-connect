@@ -3,6 +3,7 @@
 #include "install.h"
 #include <arpa/inet.h>
 #include <errno.h>
+#include <poll.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <stdio.h>
@@ -18,8 +19,9 @@ static int g_active_sock = -1;
 static u8 g_lan_enabled;
 static volatile u8 g_lan_listening;
 static u16 g_lan_port = 7331;
-static u32 g_allow_net;  // host byte order
-static u32 g_allow_mask; // host byte order
+typedef struct { u32 net, mask; } Profile;
+static Profile profiles[8];
+static size_t profile_count; // host byte order
 static char g_token[68];
 static size_t g_token_len;
 static u8 g_model, g_fw_maj, g_fw_min, g_fw_mic;
@@ -131,9 +133,9 @@ static bool load_lan_config(void) {
     fsFsClose(&sd);
     if (R_FAILED(rc) || got != (u64)size) return false;
 
-    bool enabled = false, has_cidr = false;
+    bool enabled = false;
+    size_t count = 0;
     u16 port = 7331;
-    u32 net = 0, mask = 0;
     char tok[68] = {0};
 
     char *p = buf;
@@ -159,7 +161,9 @@ static bool load_lan_config(void) {
                     size_t n = strlen(val);
                     if (n >= 16 && n < sizeof(tok)) memcpy(tok, val, n + 1);
                 } else if (!strcasecmp(p, "allow_cidr")) {
-                    has_cidr = parse_cidr(val, &net, &mask);
+                    if (count == 8 || !parse_cidr(val, &profiles[count].net, &profiles[count].mask))
+                        return false;
+                    count++;
                 }
             }
         }
@@ -167,11 +171,10 @@ static bool load_lan_config(void) {
         p = eol + 1;
     }
 
-    if (!enabled || !has_cidr || !tok[0]) return false;
+    if (!enabled || !count || !tok[0]) return false;
     g_lan_enabled = 1;
     g_lan_port = port;
-    g_allow_net = net;
-    g_allow_mask = mask;
+    profile_count = count;
     g_token_len = strlen(tok);
     memcpy(g_token, tok, g_token_len + 1);
     return true;
@@ -298,6 +301,38 @@ static void handle_client(int fd) {
     lan_unlock();
 }
 
+static bool trusted_pair(u32 local, u32 peer) {
+    for (size_t i = 0; i < profile_count; i++) {
+        Profile p = profiles[i];
+        if ((local & p.mask) == p.net && (peer & p.mask) == p.net) return true;
+    }
+    return false;
+}
+
+static u32 current_ip(void) {
+    u32 ip = 0;
+    if (R_SUCCEEDED(nifmInitialize(NifmServiceType_User))) {
+        nifmGetCurrentIpAddress(&ip);
+        nifmExit();
+    }
+    return ip;
+}
+
+// Sign the nonce and the current network-order address. Never broadcast credentials.
+static void discovery_reply(int fd) {
+    struct sockaddr_in peer = {0};
+    socklen_t len = sizeof peer;
+    u8 packet[28];
+    ssize_t n = recvfrom(fd, packet, sizeof packet, 0, (struct sockaddr *)&peer, &len);
+    if (n != 24 || memcmp(packet, "NXFIND01", 8)) return;
+    u32 ip = current_ip();
+    if (!trusted_pair(ntohl(ip), ntohl(peer.sin_addr.s_addr))) return;
+    memcpy(packet + 24, &ip, 4);
+    u8 mac[32];
+    hmacSha256CalculateMac(mac, g_token, g_token_len, packet, sizeof packet);
+    sendto(fd, mac, sizeof mac, 0, (struct sockaddr *)&peer, len);
+}
+
 static void lan_worker(void *arg) {
     (void)arg;
     // Wait briefly for SD card mount availability right after boot.
@@ -312,8 +347,8 @@ static void lan_worker(void *arg) {
         .tcp_rx_buf_size     = 0x8000,
         .tcp_tx_buf_max_size = 0x10000,
         .tcp_rx_buf_max_size = 0x10000,
-        .udp_tx_buf_size     = 0,
-        .udp_rx_buf_size     = 0,
+        .udp_tx_buf_size     = 4096,
+        .udp_rx_buf_size     = 8192,
         .sb_efficiency       = 2,
         .num_bsd_sessions    = 1,
         .bsd_service_type    = BsdServiceType_User,
@@ -325,12 +360,8 @@ static void lan_worker(void *arg) {
     // Catch DHCP promptly during boot, then back off if Wi-Fi stays offline.
     int fast_polls = 60;
     for (;;) {
-        u32 ip = 0;
-        if (R_SUCCEEDED(nifmInitialize(NifmServiceType_User))) {
-            nifmGetCurrentIpAddress(&ip);
-            nifmExit();
-        }
-        if (!ip) {
+        u32 ip = current_ip();
+        if (!trusted_pair(ntohl(ip), ntohl(ip))) {
             g_lan_listening = 0;
             svcSleepThread(fast_polls ? 500000000ULL : 3000000000ULL);
             if (fast_polls) --fast_polls;
@@ -357,8 +388,22 @@ static void lan_worker(void *arg) {
             continue;
         }
 
+        int udp = socket(AF_INET, SOCK_DGRAM, 0);
+        if (udp < 0 || bind(udp, (struct sockaddr *)&addr, sizeof addr) < 0) {
+            if (udp >= 0) close(udp);
+            close(srv);
+            svcSleepThread(1000000000ULL);
+            continue;
+        }
         g_lan_listening = 1;
+        struct pollfd fds[] = {{srv, POLLIN, 0}, {udp, POLLIN, 0}};
         for (;;) {
+            int ready = poll(fds, 2, 3000);
+            if (ready < 0 && errno == EINTR) continue;
+            if (ready < 0 || ((fds[0].revents | fds[1].revents) & (POLLERR | POLLHUP | POLLNVAL))) break;
+            if (!ready && current_ip() != ip) break;
+            if (fds[1].revents & POLLIN) discovery_reply(udp);
+            if (!(fds[0].revents & POLLIN)) continue;
             struct sockaddr_in peer = {0};
             socklen_t plen = sizeof peer;
             int cli = accept(srv, (struct sockaddr *)&peer, &plen);
@@ -367,13 +412,14 @@ static void lan_worker(void *arg) {
                 break;
             }
             u32 peer_ip = ntohl(peer.sin_addr.s_addr);
-            if ((peer_ip & g_allow_mask) == g_allow_net)
+            if (trusted_pair(ntohl(current_ip()), peer_ip))
                 handle_client(cli);
             else
                 send_http(cli, "403 Forbidden", "application/json", "{\"error\":\"forbidden\"}");
             close(cli);
         }
         g_lan_listening = 0;
+        close(udp);
         close(srv);
         svcSleepThread(2000000000ULL);
     }
