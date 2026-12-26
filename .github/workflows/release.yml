@@ -150,7 +150,7 @@ jobs:
           cp README.md CONTRIBUTING.md LICENSE "$ROOT/"
           cp docs/usage.md "$ROOT/docs/"
 
-          cp assets/icon.svg "$ROOT/assets/"
+          cp assets/banner.png "$ROOT/assets/"
           mkdir -p dist
           SOURCE="NX-Connect-${TAG}-source"
           mkdir -p "$SOURCE/.cargo"

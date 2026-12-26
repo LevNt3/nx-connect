@@ -1,4 +1,4 @@
-<img src="assets/icon.svg" width="56" alt="">
+<img src="assets/banner.png" width="100%" alt="NX Connect commands in a terminal next to a Nintendo Switch showing its System Settings screen">
 
 # NX Connect
 
