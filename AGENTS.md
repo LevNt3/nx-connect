@@ -21,7 +21,7 @@ Start with a multi-OS bridge. Bring native USB support forward, then replace exi
 3. Discover Hekate entries and select a one-time destination. Study [ftpsrv](https://github.com/ITotalJustice/ftpsrv)'s Mariko RTC path. Preserve the known-good Atmosphère default.
 4. Add optional home LAN support. Prefer USB when both are available. Expose only capabilities the active OS and transport actually support.
 5. Integrate Android through ADB and Linux through SSH/SFTP. Validate Linux USB gadget mode on the target kernel.
-6. Automate deployments and tests for the two local ports. Keep native changes in their respective repos.
+6. Automate deployments and tests for the two local ports. Keep native changes in their respective repos. On 2026-12-26 `replace`, first-time port folders, recovery from a deliberately hung startup unlock, and faster uploads (128 MiB in 4.7 s instead of 8.2 s) passed on the V2. The Windows port's firmware returned to Atmosphère by itself twice, using a Hekate entry with `nx_return=1` and an SD-read-only `bl33.bin`. That shows BL31, UEFI, display and SD reads work, not that Windows boots.
    - `~/windows-on-switch-v2` — BL31/BL33 deployment, UEFI checkpoints, then driver diagnostics. Retail Wi-Fi support is unfinished.
    - `~/ios-on-switch-v2` — reuse `tools/hwtest`, panic reports, and the SwitchUSB and SwitchWLAN drivers. OLED results don't establish V2 compatibility.
 7. Investigate watchdog recovery, native OS services, and a Hekate USB interface for pre-OS diagnostics. Keep stock Hekate usable until a recovery path is proven.
