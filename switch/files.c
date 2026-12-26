@@ -58,24 +58,26 @@ static Result mount_sd(void) {
     return 0;
 }
 
-static bool protected_path(const char *path) {
-    static const char *roots[] = {
-        "/atmosphere", "/bootloader", "/emuMMC", "/Nintendo",
-        "/switchroot", "/EFI", "/payload.bin", "/hbmenu.nro"
-    };
-    for (size_t i = 0; i < sizeof roots / sizeof *roots; ++i) {
+static bool under(const char *path, const char *const *roots, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
         size_t n = strlen(roots[i]);
         if (!strncasecmp(path, roots[i], n) && (!path[n] || path[n] == '/')) return true;
     }
     return false;
 }
 
+static bool protected_path(const char *path) {
+    static const char *const roots[] = {
+        "/atmosphere", "/bootloader", "/emuMMC", "/Nintendo",
+        "/switchroot", "/EFI", "/payload.bin", "/hbmenu.nro"
+    };
+    return under(path, roots, sizeof roots / sizeof *roots);
+}
+
 // Port boot files may be replaced. Anything Atmosphere or Hekate needs to start may not.
 static bool replaceable(const char *path) {
-    static const char *roots[] = {"/switchroot/", "/bootloader/ini/", "/EFI/"};
-    for (size_t i = 0; i < sizeof roots / sizeof *roots; ++i)
-        if (!strncasecmp(path, roots[i], strlen(roots[i]))) return true;
-    return !protected_path(path);
+    static const char *const roots[] = {"/switchroot", "/bootloader/ini", "/EFI"};
+    return under(path, roots, sizeof roots / sizeof *roots) || !protected_path(path);
 }
 
 // Five maximum-length names plus type, size and terminator fit in a control reply.
@@ -114,7 +116,9 @@ static Result manage(u8 op, u64 id, u64 split, u8 *p, u32 len, u32 *out) {
     reset();
     memcpy(tx.path, path, first);
     if (op == MOVE) memcpy(tx.temp, path + first, len - first);
-    if (op != LIST && (protected_path(tx.path) || protected_path(tx.temp))) return PROTECTED;
+    // A new folder destroys nothing, and a port's first install needs its own.
+    if (op == MKDIR ? !replaceable(tx.path)
+                    : op != LIST && (protected_path(tx.path) || protected_path(tx.temp))) return PROTECTED;
     Result rc = mount_sd();
     if (R_FAILED(rc)) return rc;
     if (op == LIST) {

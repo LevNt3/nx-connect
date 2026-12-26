@@ -8,7 +8,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-enum { PUT = 1, FINISH = 5, REPLACE = 26 };
+enum { PUT = 1, FINISH = 5, MKDIR = 9, REMOVE = 11, REPLACE = 26 };
 enum { INVALID = 0xff000001, EXISTS, MISMATCH, NO_SPACE, PROTECTED, MISSING = 0x202, IO_FAILED = 0x1234 };
 
 static char root[128];
@@ -199,6 +199,12 @@ int main(void) {
     CHECK(replace("/switchroot/../atmosphere/package3") == INVALID);
     put_old("/bootloader/ini/w.ini");
     CHECK(replace("/bootloader/ini/w.ini") == 0 && IS_NEW("/bootloader/ini/w.ini"));
+
+    const char *folder = "/switchroot/new", *blocked = "/atmosphere/new";
+    CHECK(control(MKDIR, 0, folder, strlen(folder)) == 0 && !access(host(folder), F_OK));
+    CHECK(control(MKDIR, 0, blocked, strlen(blocked)) == PROTECTED);
+    CHECK(control(REMOVE, 0, folder, strlen(folder)) == PROTECTED && !access(host(folder), F_OK));
+    CHECK(control(REMOVE, 0, "/switchroot", 11) == PROTECTED);
 
     put_old(file);
     CHECK(send_new(PUT, file, false, sizeof new_data) == EXISTS && IS_OLD(file)); // upload never overwrites
