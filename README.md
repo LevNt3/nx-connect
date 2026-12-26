@@ -9,7 +9,7 @@ Control a modded Nintendo Switch from Linux, Windows, macOS, or an AI assistant 
 
 **[Download latest release](https://github.com/LevNt3/nx-connect/releases/latest)** · [Command guide](docs/usage.md) · [MCP setup](docs/usage.md#connect-an-ai-assistant) · [Contributing](CONTRIBUTING.md) · [License](LICENSE)
 
-**v0.1.0** includes Linux x86-64 (glibc 2.38+) and the Switch module. Windows, macOS and automatic Wi-Fi discovery are in development. For v0.1.0, use the [matching guide](https://github.com/LevNt3/nx-connect/blob/v0.1.0/docs/usage.md).
+**v0.2.0** includes the Switch module and Linux, Windows and macOS builds. Windows and macOS are experimental and untested on hardware.
 
 ## Features
 
@@ -57,7 +57,7 @@ See [docs/usage.md](docs/usage.md) for the full command list, [MCP setup](docs/u
 ## Requirements & caveats
 
 - **Tested on:** Switch V2 (Mariko / Iowa) running Atmosphère emuMMC + Hekate, firmware 23.6.0.
-- **Host binaries:** Linux x86-64 (glibc 2.35+), Windows x86-64 (WinUSB via Zadig for USB), macOS universal (Apple Silicon + Intel, *untested on hardware*), or [build from source](CONTRIBUTING.md#build-on-linux).
+- **Host binaries:** Linux x86-64 (glibc 2.35+), Windows x86-64 (WinUSB via Zadig for USB, *untested on hardware*), macOS universal (Apple Silicon + Intel, *untested on hardware*), or [build from source](CONTRIBUTING.md#build-on-linux).
 - **Security:** Experimental sysmodule. Any USB host has full file, input, and reboot control; optional Wi-Fi uses plain HTTP + Bearer token. Only use on trusted machines and a private home LAN. Back up your SD card first.
 - **Sleep:** Cannot wake a sleeping Switch — press POWER to wake it.
 

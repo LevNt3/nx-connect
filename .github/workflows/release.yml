@@ -95,19 +95,7 @@ jobs:
       - run: cargo build --release --locked --target x86_64-apple-darwin
       - name: Create universal macOS binary
         run: |
-          cp assets/icon.svg "$ROOT/assets/"
-          mkdir -p dist
-          SOURCE="NX-Connect-${TAG}-source"
-          mkdir -p "$SOURCE/.cargo"
-          git archive HEAD | tar -x -C "$SOURCE"
-          (cd "$SOURCE" && cargo vendor --locked --versioned-dirs vendor > .cargo/config.toml)
-          tar -czf "dist/$SOURCE.tar.gz" "$SOURCE"
-          mkdir -p "$ROOT/licenses"
-          cd "$SOURCE/vendor"
-          find . -type f \( -iname 'license*' -o -iname 'copying*' -o -iname 'notice*' \) \
-            -exec cp --parents -t "../../$ROOT/licenses/" {} +
-          cd ../..
-          test -s "$ROOT"/licenses/libusb1-sys-*/libusb/COPYING-macos
+          mkdir -p dist-macos
           lipo -create \
             target/aarch64-apple-darwin/release/nx-connect \
             target/x86_64-apple-darwin/release/nx-connect \
@@ -201,7 +189,7 @@ jobs:
           TAG="$GITHUB_REF_NAME"
           sha256sum -c SHA256SUMS
           cat > release-notes.md <<EOF
-          Control a modded Switch over USB or private Wi-Fi from Linux, Windows or macOS.
+          Control a modded Switch over USB from Linux, Windows or macOS. Wi-Fi support is experimental and can be unreliable, so use a USB-C data cable for now.
 
           ## Install
 
