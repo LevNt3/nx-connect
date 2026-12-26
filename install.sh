@@ -17,7 +17,7 @@ main() {
   trap 'rm -rf "$tmp"' EXIT
 
   echo "Downloading $zip..."
-  curl -fsSL -o "$tmp/$zip" "https://github.com/LevNt3/nx-connect/releases/latest/download/$zip"
+  curl -fsSL -o "$tmp/$zip" "https://github.com/slevyy-dev/nx-connect/releases/latest/download/$zip"
   if command -v unzip >/dev/null; then unzip -q "$tmp/$zip" -d "$tmp"
   elif command -v python3 >/dev/null; then python3 -m zipfile -e "$tmp/$zip" "$tmp"
   else fail "install unzip, then try again."; fi
