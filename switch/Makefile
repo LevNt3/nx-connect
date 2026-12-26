@@ -3,7 +3,7 @@ export PATH := $(DEVKITPRO)/devkitA64/bin:$(DEVKITPRO)/tools/bin:$(PATH)
 OUT := build/sd/atmosphere/contents/420000004e584301
 CC := aarch64-none-elf-gcc
 
-.PHONY: all
+.PHONY: all test
 all: $(OUT)/exefs.nsp
 
 $(OUT)/exefs.nsp: main.c files.c dev.c install.c lan.c lock.c dev.h files.h install.h lan.h npdm.json package.py Makefile
@@ -17,3 +17,9 @@ $(OUT)/exefs.nsp: main.c files.c dev.c install.c lan.c lock.c dev.h files.h inst
 	python3 package.py $@
 	touch $(OUT)/flags/boot2.flag
 	cp libnx-LICENSE.md libjpeg-turbo-LICENSE.md build/
+
+# Runs on the computer with its own C compiler. devkitPro is not needed.
+test:
+	mkdir -p build
+	cc -std=gnu11 -Wall -Wextra -Werror -Itests tests/files_test.c files.c -o build/files_test
+	build/files_test

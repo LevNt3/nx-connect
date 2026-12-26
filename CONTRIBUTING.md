@@ -54,7 +54,7 @@ The files for the SD card are in `switch/build/sd/`. Follow the [installation in
 ## Before opening a pull request
 
 1. Keep the change focused. Add a regression test for new behavior and update the relevant examples.
-2. Run `cargo test --locked` and `git diff --check`. Rebuild the module if you changed Switch code. Keep build artifacts and local config out of Git.
+2. Run `cargo test --locked` and `git diff --check`. If you changed Switch code, rebuild the module and run `make -C switch test` on Linux or macOS. Keep build artifacts and local config out of Git.
 3. For hardware tests, use a backed-up emuMMC and keep independent SD access available. Start with `status` and a screenshot. Use disposable files for transfer tests. Verify hashes before rebooting and the running build afterward.
 4. Describe what you tested and what remains unverified. Separate a command acknowledgment from a confirmed outcome. If a connection drops, inspect the device before retrying writes, reboots or controller input.
 

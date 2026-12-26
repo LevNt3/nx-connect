@@ -1,0 +1,212 @@
+// Runs files.c against a temporary directory, with failures injected into the file swap.
+#include "../dev.h"
+#include "../files.h"
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+enum { PUT = 1, FINISH = 5, REPLACE = 26 };
+enum { INVALID = 0xff000001, EXISTS, MISMATCH, NO_SPACE, PROTECTED, MISSING = 0x202, IO_FAILED = 0x1234 };
+
+static char root[128];
+static int renames, fail_mask, failures, checks;
+#define CHECK(x) do { checks++; if (!(x)) { failures++; printf("line %d: %s\n", __LINE__, #x); } } while (0)
+
+static const char *host(const char *path) {
+    static char buf[2][1024];
+    static int i;
+    i ^= 1;
+    snprintf(buf[i], sizeof buf[i], "%s%s", root, path);
+    return buf[i];
+}
+
+// Any deterministic digest works: the test plays both sides.
+void sha256ContextCreate(Sha256Context *c) { c->hash = 1469598103934665603ULL; }
+void sha256ContextUpdate(Sha256Context *c, const void *data, size_t n) {
+    for (const u8 *p = data; n--; p++) c->hash = (c->hash ^ *p) * 1099511628211ULL;
+}
+void sha256ContextGetHash(Sha256Context *c, void *out) { memset(out, 0, 32); memcpy(out, &c->hash, 8); }
+
+Result fsInitialize(void) { return 0; }
+Result fsOpenSdCardFileSystem(FsFileSystem *fs) { (void)fs; return 0; }
+void fsFsClose(FsFileSystem *fs) { (void)fs; }
+Result fsFsCreateFile(FsFileSystem *fs, const char *path, s64 size, u32 option) {
+    (void)fs; (void)option;
+    int fd = open(host(path), O_CREAT | O_EXCL | O_WRONLY, 0644);
+    if (fd < 0) return 0x402;
+    Result rc = ftruncate(fd, size) ? IO_FAILED : 0;
+    close(fd);
+    return rc;
+}
+Result fsFsDeleteFile(FsFileSystem *fs, const char *path) { (void)fs; return unlink(host(path)) ? MISSING : 0; }
+Result fsFsRenameFile(FsFileSystem *fs, const char *from, const char *to) {
+    (void)fs;
+    if (fail_mask >> renames++ & 1) return IO_FAILED;
+    if (!access(host(to), F_OK)) return 0x402; // Horizon refuses to rename over a file.
+    return rename(host(from), host(to)) ? MISSING : 0;
+}
+Result fsFsCreateDirectory(FsFileSystem *fs, const char *path) { (void)fs; return mkdir(host(path), 0755) ? IO_FAILED : 0; }
+Result fsFsDeleteDirectory(FsFileSystem *fs, const char *path) { (void)fs; return rmdir(host(path)) ? IO_FAILED : 0; }
+Result fsFsRenameDirectory(FsFileSystem *fs, const char *from, const char *to) { return fsFsRenameFile(fs, from, to); }
+Result fsFsGetEntryType(FsFileSystem *fs, const char *path, FsDirEntryType *type) {
+    (void)fs;
+    struct stat st;
+    if (stat(host(path), &st)) return MISSING;
+    *type = S_ISDIR(st.st_mode) ? FsDirEntryType_Dir : FsDirEntryType_File;
+    return 0;
+}
+Result fsFsGetFreeSpace(FsFileSystem *fs, const char *path, s64 *space) { (void)fs; (void)path; *space = 1LL << 40; return 0; }
+Result fsFsOpenFile(FsFileSystem *fs, const char *path, u32 mode, FsFile *file) {
+    (void)fs;
+    file->fd = open(host(path), mode & FsOpenMode_Write ? O_RDWR : O_RDONLY);
+    return file->fd < 0 ? MISSING : 0;
+}
+Result fsFsOpenDirectory(FsFileSystem *fs, const char *path, u32 mode, FsDir *dir) { (void)fs; (void)path; (void)mode; (void)dir; return IO_FAILED; }
+Result fsDirRead(FsDir *dir, s64 *count, size_t max, FsDirectoryEntry *entries) { (void)dir; (void)count; (void)max; (void)entries; return IO_FAILED; }
+void fsDirClose(FsDir *dir) { (void)dir; }
+Result fsFileRead(FsFile *file, s64 off, void *buf, u64 n, u32 option, u64 *got) { (void)option; *got = pread(file->fd, buf, n, off); return 0; }
+Result fsFileWrite(FsFile *file, s64 off, const void *buf, u64 n, u32 option) { (void)option; return pwrite(file->fd, buf, n, off) == (ssize_t)n ? 0 : IO_FAILED; }
+Result fsFileFlush(FsFile *file) { (void)file; return 0; }
+Result fsFileGetSize(FsFile *file, s64 *size) { *size = lseek(file->fd, 0, SEEK_END); return 0; }
+void fsFileClose(FsFile *file) { close(file->fd); }
+
+static Event event;
+static const u8 *incoming;
+static size_t unplug_after;
+static u32 last;
+static u8 reply[CONTROL_SIZE];
+Event *usbCommsGetReadCompletionEvent(u32 iface) { (void)iface; return &event; }
+Event *usbCommsGetWriteCompletionEvent(u32 iface) { (void)iface; return &event; }
+Result eventWait(Event *e, u64 timeout) { (void)e; (void)timeout; return 0; }
+Result usbCommsReadAsync(void *buf, size_t n, u32 *urb, u32 iface) {
+    (void)urb; (void)iface;
+    last = n <= unplug_after ? n : 0; // A pulled cable completes with no data.
+    memcpy(buf, incoming, last);
+    incoming += last;
+    unplug_after -= last;
+    return 0;
+}
+Result usbCommsGetReadResult(u32 urb, u32 *got, u32 iface) { (void)urb; (void)iface; *got = last; return 0; }
+Result usbCommsWriteAsync(const void *buf, size_t n, u32 *urb, u32 iface) { (void)buf; (void)urb; (void)iface; last = n; return 0; }
+Result usbCommsGetWriteResult(u32 urb, u32 *sent, u32 iface) { (void)urb; (void)iface; *sent = last; return 0; }
+size_t usbCommsWrite(const void *buf, size_t n) { memcpy(reply, buf, n); return n; }
+
+bool lan_is_active(void) { return false; }
+bool io_read_exact(void *buf, size_t n) { (void)buf; (void)n; return false; }
+bool io_write_all(const void *buf, size_t n) { (void)buf; (void)n; return false; }
+Result lan_get_info(u8 out[8]) { (void)out; return IO_FAILED; }
+Result dev_request(FsFileSystem *sd, u8 *p, u32 len, u32 *out) { (void)sd; (void)p; (void)len; (void)out; return IO_FAILED; }
+void send_screen(void) {}
+Result install_request(u8 *p, u32 len, u32 *out) { (void)p; (void)len; (void)out; return IO_FAILED; }
+void install_stream_nca(void) {}
+void install_reset(void) {}
+bool install_active(void) { return false; }
+
+static u8 old_data[700001], new_data[3000003];
+static u64 id;
+
+static u32 control(u8 op, u64 size, const void *data, u32 len) {
+    u8 *p = io_buf[0];
+    memset(p, 0, 32);
+    memcpy(p, "NXFILE03", 8);
+    memcpy(p + 8, &id, 8);
+    memcpy(p + 16, &size, 8);
+    memcpy(p + 24, &len, 4);
+    p[28] = op;
+    memcpy(p + 32, data, len);
+    file_handle(32 + len + ((32 + len) % 64 == 0));
+    u32 rc;
+    memcpy(&rc, reply + 16, 4);
+    return rc;
+}
+
+static u32 send_new(u8 op, const char *path, bool corrupt, size_t plug) {
+    Sha256Context sha;
+    u8 hash[32];
+    sha256ContextCreate(&sha);
+    sha256ContextUpdate(&sha, new_data, sizeof new_data);
+    sha256ContextGetHash(&sha, hash);
+    hash[0] ^= corrupt;
+    id++;
+    renames = 0;
+    incoming = new_data;
+    unplug_after = plug;
+    u32 rc = control(op, sizeof new_data, path, strlen(path));
+    return rc ? rc : control(FINISH, 0, hash, sizeof hash);
+}
+static u32 replace(const char *path) { return send_new(REPLACE, path, false, sizeof new_data); }
+
+static void put_old(const char *path) {
+    FILE *f = fopen(host(path), "wb");
+    if (!f || fwrite(old_data, 1, sizeof old_data, f) != sizeof old_data || fclose(f)) exit(2);
+}
+static bool holds(const char *path, const u8 *want, size_t size) {
+    static u8 buf[sizeof new_data + 1];
+    FILE *f = fopen(host(path), "rb");
+    if (!f) return false;
+    size_t n = fread(buf, 1, sizeof buf, f);
+    fclose(f);
+    return n == size && !memcmp(buf, want, size);
+}
+#define IS_OLD(path) holds(path, old_data, sizeof old_data)
+#define IS_NEW(path) holds(path, new_data, sizeof new_data)
+static bool leftover(const char *ext) {
+    char path[64];
+    snprintf(path, sizeof path, "/nx-connect-%016llx.%s", (unsigned long long)id, ext);
+    return !access(host(path), F_OK);
+}
+#define CLEAN() (!leftover("part") && !leftover("old"))
+
+int main(void) {
+    static const char file[] = "/switchroot/w/bl33.bin";
+    strcpy(root, "/tmp/nx-files-test-XXXXXX");
+    if (!mkdtemp(root)) return 2;
+    const char *dirs[] = {"/switchroot", "/switchroot/w", "/bootloader", "/bootloader/ini"};
+    for (int i = 0; i < 4; i++) if (mkdir(host(dirs[i]), 0755)) return 2;
+    for (size_t i = 0; i < sizeof old_data; i++) old_data[i] = i * 7;
+    for (size_t i = 0; i < sizeof new_data; i++) new_data[i] = i * 13 + (i >> 9);
+
+    put_old(file);
+    CHECK(replace(file) == 0 && IS_NEW(file) && CLEAN());
+    unlink(host(file));
+
+    put_old(file);
+    CHECK(send_new(REPLACE, file, true, sizeof new_data) == MISMATCH && IS_OLD(file) && CLEAN());
+    CHECK(send_new(REPLACE, file, false, 1500000) != 0 && IS_OLD(file) && CLEAN()); // cable pulled
+    fail_mask = 1; // moving the old file aside fails
+    CHECK(replace(file) == IO_FAILED && IS_OLD(file) && CLEAN());
+    fail_mask = 2; // moving the new file in fails, so the old one returns
+    CHECK(replace(file) == IO_FAILED && IS_OLD(file) && CLEAN());
+    fail_mask = 6; // putting it back fails too: the original must survive at the root
+    CHECK(replace(file) == RESTORE_FAILED && leftover("old"));
+    char kept[64];
+    snprintf(kept, sizeof kept, "/nx-connect-%016llx.old", (unsigned long long)id);
+    CHECK(IS_OLD(kept));
+    unlink(host(kept));
+    fail_mask = 0;
+
+    CHECK(replace("/switchroot/w/none.bin") == MISSING && CLEAN());
+    CHECK(replace("/switchroot/w") == INVALID && CLEAN());
+    const char *protected[] = {
+        "/atmosphere/package3", "/ATMOSPHERE/package3", "/bootloader/hekate_ipl.ini",
+        "/bootloader/update.bin", "/bootloader/sys/nyx.bin", "/payload.bin", "/hbmenu.nro",
+        "/emuMMC/emummc.ini", "/Nintendo/x", MODULE_FILE
+    };
+    for (size_t i = 0; i < sizeof protected / sizeof *protected; i++) CHECK(replace(protected[i]) == PROTECTED);
+    CHECK(replace("/switchroot/../atmosphere/package3") == INVALID);
+    put_old("/bootloader/ini/w.ini");
+    CHECK(replace("/bootloader/ini/w.ini") == 0 && IS_NEW("/bootloader/ini/w.ini"));
+
+    put_old(file);
+    CHECK(send_new(PUT, file, false, sizeof new_data) == EXISTS && IS_OLD(file)); // upload never overwrites
+    CHECK(send_new(PUT, "/new.bin", false, sizeof new_data) == 0 && IS_NEW("/new.bin") && CLEAN());
+
+    char cmd[160];
+    snprintf(cmd, sizeof cmd, "rm -r '%s'", root);
+    if (system(cmd)) return 2;
+    printf("%d checks, %d failed\n", checks, failures);
+    return failures != 0;
+}
