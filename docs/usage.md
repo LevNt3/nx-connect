@@ -2,7 +2,7 @@
 
 [Installation and recovery](../README.md) · [Contributing](../CONTRIBUTING.md)
 
-Open a terminal in the extracted folder for your OS. Examples use Linux and macOS shell syntax. In Windows PowerShell, replace `./nx-connect` with `.\nx-connect.exe`. Keep the console awake. For source builds, substitute `target/release/nx-connect` for `./nx-connect`.
+[Install the command](../README.md#install) first, then run it from any folder. Examples use Linux and macOS shell syntax. Keep the console awake.
 
 ## Connect an AI assistant
 
@@ -12,7 +12,7 @@ Use an MCP client that supports local commands over standard input and output (s
 {
   "mcpServers": {
     "nx-connect": {
-      "command": "/home/you/NX-Connect/Linux/nx-connect",
+      "command": "/usr/local/bin/nx-connect",
       "args": ["mcp"],
       "env": { "NX_FILES": "/home/you/NX-files" }
     }
@@ -20,15 +20,17 @@ Use an MCP client that supports local commands over standard input and output (s
 }
 ```
 
+On Windows, use `C:\\Users\\you\\AppData\\Local\\Microsoft\\WindowsApps\\nx-connect.exe` as the command.
+
 Create the `NX_FILES` folder first. It limits where the file tools read and write on your computer. Start with “Check my Switch status and list the SD card root. Do not change anything.” Keep tool approval enabled for operations that change the console. Stop other USB clients before connecting.
 
 ## Transfer files
 
 ```sh
-./nx-connect status
-./nx-connect push ../README.md /nx-test.md
-./nx-connect pull /nx-test.md ./received.md
-cmp ../README.md ./received.md
+nx-connect status
+nx-connect push notes.txt /nx-test.txt
+nx-connect pull /nx-test.txt received.txt
+cmp notes.txt received.txt
 ```
 
 Use existing parent directories and new filenames. The SD path starts with `/` and omits `sdmc:`. Uploads are limited to 4 GiB minus one byte. Both ends hash the stream with SHA-256 and compare before publishing the temporary file. This checks transport integrity, not a second read of the storage medium. The CLI outputs byte count and hash.
@@ -41,14 +43,14 @@ After an interruption, check whether the destination exists before retrying. An 
 
 Use the file management build and verify that `status` reports `"file_management":true`. Earlier streaming modules can still upload and download. See [offline upgrades](../README.md#troubleshooting).
 
-| CLI (from the release directory) | MCP tool | Arguments |
+| CLI | MCP tool | Arguments |
 |---|---|---|
-| `./nx-connect ls /` | `file_list` | `path` (CLI defaults to root) |
-| `./nx-connect mkdir /demo` | `file_mkdir` | `path` |
-| `./nx-connect mv /demo /renamed` | `file_move` | `path`, `destination` |
-| `./nx-connect rm --yes /renamed` | `file_delete` | `path`, `confirm: true` |
+| `nx-connect ls /` | `file_list` | `path` (CLI defaults to root) |
+| `nx-connect mkdir /demo` | `file_mkdir` | `path` |
+| `nx-connect mv /demo /renamed` | `file_move` | `path`, `destination` |
+| `nx-connect rm --yes /renamed` | `file_delete` | `path`, `confirm: true` |
 
-To overwrite an existing file, run `./nx-connect replace --yes LOCAL /SD` (MCP `file_replace` with `confirm: true`) on a module that reports `"file_replace":true` (Switch V2 only). The old file is saved and verified under `~/.local/state/nx-connect/backups/` first, and the new one is read back afterward. Among the protected paths below, only `/switchroot`, `/EFI` and `/bootloader/ini` accept replacements and new folders. If power is lost mid-swap, the old file remains at the SD root as `/nx-connect-<id>.old`.
+To overwrite an existing file, run `nx-connect replace --yes LOCAL /SD` (MCP `file_replace` with `confirm: true`) on a module that reports `"file_replace":true` (Switch V2 only). The old file is saved and verified under `~/.local/state/nx-connect/backups/` first, and the new one is read back afterward. Among the protected paths below, only `/switchroot`, `/EFI` and `/bootloader/ini` accept replacements and new folders. If power is lost mid-swap, the old file remains at the SD root as `/nx-connect-<id>.old`.
 
 Listings include names, types and file sizes. Use an absolute SD path without a trailing slash. Moves and renames require a new destination in an existing parent directory. Deletion is permanent and limited to one file or one empty directory. Confirm the exact path before removal. If the USB connection drops, list the parent directories before retrying.
 
@@ -87,11 +89,11 @@ If an operation times out, inspect the console and installed file before retryin
 Check `"controller":true` in `status`. Commands attach a virtual Pro Controller on first use (`hiddbg` HDLS) and keep it attached across subsequent calls until `detach` (or reboot), automatically releasing to neutral at the end of every sequence so buttons cannot stick. Up to 32 steps and 25 seconds total per call.
 
 ```sh
-./nx-connect input right right
-./nx-connect input lstick:32767,0@120
-./nx-connect input home@1100
-./nx-connect input b@100,400 left left left
-./nx-connect detach
+nx-connect input right right
+nx-connect input lstick:32767,0@120
+nx-connect input home@1100
+nx-connect input b@100,400 left left left
+nx-connect detach
 ```
 
 CLI step syntax: button names (`a`, `b`, `x`, `y`, `l`, `r`, `zl`, `zr`, `ls`/`lstick`, `rs`/`rstick`, `plus`, `minus`, `up`, `down`, `left`, `right`, `home`, `capture`) or sticks (`lstick:X,Y`, `rstick:X,Y` in `-32767..32767`), joined with `+` for combos, optional `@HOLD[,WAIT]` in ms (default `100,150`), or `wait@MS`. MCP `controller_input` takes `{"steps":[{"buttons":[...],"left_stick":[x,y],"right_stick":[x,y],"hold_ms":100,"wait_ms":150}]}` and `controller_detach` detaches the virtual controller.
@@ -101,9 +103,9 @@ CLI step syntax: button names (`a`, `b`, `x`, `y`, `l`, `r`, `zl`, `zr`, `ls`/`l
 Check `"install":true` in `status`. Stream-installs NSP, NSZ, XCI, and XCZ packages over USB directly into Switch content storage (default SD card, or `--nand` for user NAND) using double-buffered 256 KiB DMA streaming and SHA-256 verification on every NCA. No `prod.keys` are required on the host or Switch: the host parses PFS0/HFS0 containers and decompresses/re-encrypts solid and `NCZBLOCK` NSZ/XCZ streams on the fly, while the Switch installs NCAs via `ncm`, imports `.tik`/`.cert` via `es`, mounts `.cnmt.nca` via Horizon OS `fsOpenFileSystemWithId`, and registers titles via `ncm` + `ns:am2`. Already-installed NCAs with matching sizes are skipped, and interrupted streams clean up placeholders automatically.
 
 ```sh
-./nx-connect titles
-./nx-connect install ./game.nsz
-./nx-connect install --nand ./update.nsp
+nx-connect titles
+nx-connect install ./game.nsz
+nx-connect install --nand ./update.nsp
 ```
 
 MCP exposes `title_list` and `game_install` (`{"local":"game.nsz","storage":"sd","confirm":true}` relative to `NX_FILES`).
@@ -115,14 +117,14 @@ USB has priority. For Wi-Fi, install matching host and Switch builds and check f
 Connect over USB to enroll up to eight private IPv4 subnets. Use the actual network ranges for your home and hotspot. On Linux, run `ip -4 route` on each network and look for the subnet next to your Wi-Fi interface. The example below replaces the entire list and generates a new token. Include all the networks you want to keep. Setup replaces the SD configuration before saving the computer’s copy. If interrupted, reconnect over USB and run setup again before rebooting.
 
 ```sh
-./nx-connect lan-setup 192.168.1.0/24,10.42.0.0/24
-./nx-connect reboot --yes
-./nx-connect lan-status
+nx-connect lan-setup 192.168.1.0/24,10.42.0.0/24
+nx-connect reboot --yes
+nx-connect lan-status
 ```
 
-Connect both devices to the same enrolled Wi-Fi network. Unplug USB and run `./nx-connect status`. Look for `"transport":"lan"`. The CLI and MCP rediscover the console on each connection. Finish transfers before switching networks. Interrupted transfers do not resume.
+Connect both devices to the same enrolled Wi-Fi network. Unplug USB and run `nx-connect status`. Look for `"transport":"lan"`. The CLI and MCP rediscover the console on each connection. Finish transfers before switching networks. Interrupted transfers do not resume.
 
-- **Discovery** uses UDP on the same port as TCP control (default 7331). The host checks a fresh HMAC-SHA256 response tied to the Switch IP before sending the bearer token. If broadcasts are blocked, use `./nx-connect lan-host 192.168.1.42` with the current Switch IP as a direct discovery hint. Both devices must be able to communicate.
+- **Discovery** uses UDP on the same port as TCP control (default 7331). The host checks a fresh HMAC-SHA256 response tied to the Switch IP before sending the bearer token. If broadcasts are blocked, use `nx-connect lan-host 192.168.1.42` with the current Switch IP as a direct discovery hint. Both devices must be able to communicate.
 - **Trust** is based on subnet, not Wi-Fi name. Unrelated networks can use the same subnet. Discovery does not encrypt the HTTP session. Use private networks you trust and never forward the port.
 - **Overrides** include `NX_TRANSPORT=usb` and `NX_TRANSPORT=lan`. Setting both `NX_LAN_HOST` and `NX_LAN_TOKEN` bypasses discovery and sends the token directly to that address. Use this only with a verified address.
 

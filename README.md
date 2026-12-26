@@ -9,7 +9,7 @@ Control a modded Nintendo Switch from Linux, Windows, macOS, or an AI assistant 
 
 **[Download latest release](https://github.com/LevNt3/nx-connect/releases/latest)** · [Command guide](docs/usage.md) · [MCP setup](docs/usage.md#connect-an-ai-assistant) · [Contributing](CONTRIBUTING.md) · [License](LICENSE)
 
-**v0.3.0** includes the Switch module and Linux, Windows and macOS builds. Windows and macOS are experimental and untested on hardware.
+**v0.3.1** includes the Switch module and Linux, Windows and macOS builds. Windows and macOS are experimental and untested on hardware.
 
 ## Requirements
 
@@ -22,7 +22,7 @@ Control a modded Nintendo Switch from Linux, Windows, macOS, or an AI assistant 
 **Computer**
 
 - **A USB-C data cable.** Charge-only cables won't work.
-- **Linux** x86-64 with glibc 2.35 or newer (Ubuntu 22.04+). Some systems need the included [USB permission rule](#troubleshooting).
+- **Linux** x86-64 with glibc 2.35 or newer (Ubuntu 22.04+).
 - **Windows** x86-64 (experimental). You may need [Zadig](https://zadig.akeo.ie/) to install the USB driver. See [Troubleshooting](#troubleshooting) first.
 - **macOS** 11 or newer, Apple Silicon or Intel (experimental). No extra software needed.
 - **For AI control (optional),** any app that supports local [MCP](https://modelcontextprotocol.io/) servers. See [MCP setup](docs/usage.md#connect-an-ai-assistant).
@@ -40,13 +40,22 @@ You don't need Rust or devkitPro unless you [build from source](CONTRIBUTING.md#
 
 ## Install
 
-1. Download and extract **`NX-Connect-*.zip`** from [Releases](https://github.com/LevNt3/nx-connect/releases/latest).
-2. Copy the `atmosphere` folder from `SD/` to the root of your Switch's SD card. If asked, choose **Merge**, not Replace.
-3. Restart the Switch into Atmosphère and connect it to your computer with a USB-C data cable.
-4. Open a terminal in the `Linux`, `macOS` or `Windows` folder and run:
+1. Install the app on your computer by pasting one line into a terminal.
+
+   Linux and macOS:
    ```sh
-   ./nx-connect status       # Linux, macOS
-   .\nx-connect.exe status   # Windows
+   curl -fsSL https://raw.githubusercontent.com/LevNt3/nx-connect/main/install.sh | sh
+   ```
+   Windows (PowerShell):
+   ```powershell
+   irm https://raw.githubusercontent.com/LevNt3/nx-connect/main/install.ps1 | iex
+   ```
+   Or download the ZIP for your system from [Releases](https://github.com/LevNt3/nx-connect/releases/latest) and run the app inside it.
+2. Download [`nx-connect-switch.zip`](https://github.com/LevNt3/nx-connect/releases/latest/download/nx-connect-switch.zip) and extract it to the root of your Switch's SD card. If asked, choose **Merge**, not Replace.
+3. Restart the Switch into Atmosphère and connect it to your computer with a USB-C data cable.
+4. Open a new terminal in any folder and run:
+   ```sh
+   nx-connect status
    ```
 
 `"connected":true` means it works. If not, see [Troubleshooting](#troubleshooting).
@@ -54,13 +63,13 @@ You don't need Rust or devkitPro unless you [build from source](CONTRIBUTING.md#
 ## Usage
 
 ```sh
-./nx-connect ls /                                  # list SD card root
-./nx-connect push notes.txt /notes.txt             # upload file (SHA-256 verified)
-./nx-connect pull /notes.txt copy.txt              # download file
-./nx-connect install ./game.nsz                    # stream-install NSP/NSZ/XCI/XCZ
-./nx-connect input right right a                   # virtual Pro Controller input
-./nx-connect boot-entries                          # list Hekate boot entries
-./nx-connect reboot --yes "Atmosphere PKG3 emuMMC" # one-time reboot + auto-unlock
+nx-connect ls /                                  # list SD card root
+nx-connect push notes.txt /notes.txt             # upload file (SHA-256 verified)
+nx-connect pull /notes.txt copy.txt              # download file
+nx-connect install ./game.nsz                    # stream-install NSP/NSZ/XCI/XCZ
+nx-connect input right right a                   # virtual Pro Controller input
+nx-connect boot-entries                          # list Hekate boot entries
+nx-connect reboot --yes "Atmosphere PKG3 emuMMC" # one-time reboot + auto-unlock
 ```
 
 See [docs/usage.md](docs/usage.md) for the full command list, [MCP setup](docs/usage.md#connect-an-ai-assistant), [home Wi-Fi setup](docs/usage.md#optional-home-wi-fi), and remote self-updates.
@@ -73,15 +82,11 @@ See [docs/usage.md](docs/usage.md) for the full command list, [MCP setup](docs/u
 
 ## Troubleshooting
 
-- **Permission denied on USB (Linux):** install the included udev rule from `Linux/`, then replug:
-  ```sh
-  sudo install -m 644 70-nx-connect.rules /etc/udev/rules.d/
-  sudo udevadm control --reload-rules
-  ```
+- **Permission denied on USB (Linux):** the installer sets up USB access, so replug the cable first. If you didn't use the installer, copy `70-nx-connect.rules` (in the Linux ZIP, or `packaging/` in the source) to `/etc/udev/rules.d/`, run `sudo udevadm control --reload-rules`, then replug.
 - **Not detected on Windows:** use [Zadig](https://zadig.akeo.ie/) to install WinUSB for the NX Connect interface only. Check that it disappears when you unplug the console, since other software can share ID `057e:3000` and replacing the wrong driver can disable another device.
 - **Blocked on macOS:** the build isn't notarized. Allow it in System Settings → Privacy & Security.
 - **Shows disconnected:** wake the Switch, close DBI or other USB homebrew, and check that `atmosphere/contents/420000004e584301/` on the SD card contains `exefs.nsp` and `flags/boot2.flag`. On Linux, `lsusb -d 057e:3000` shows whether the console is detected.
-- **Update or remove:** to update offline, replace only `exefs.nsp` while Atmosphère is off (or use [remote update](docs/usage.md#updates-and-rebooting)). To uninstall/recover, delete `atmosphere/contents/420000004e584301` from SD (and `config/nx-connect/lan.ini` + `~/.config/nx-connect/lan.json` if Wi-Fi was enabled).
+- **Update or remove:** to update the app, run its [install line](#install) again. To remove it, delete `/usr/local/bin/nx-connect`, or `%LOCALAPPDATA%\Microsoft\WindowsApps\nx-connect.exe` on Windows. To update the Switch module offline, replace only `exefs.nsp` while Atmosphère is off (or use [remote update](docs/usage.md#updates-and-rebooting)). To uninstall/recover the module, delete `atmosphere/contents/420000004e584301` from SD (and `config/nx-connect/lan.ini` + `~/.config/nx-connect/lan.json` if Wi-Fi was enabled).
 
 ## License
 

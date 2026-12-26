@@ -35,7 +35,7 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-The app is `target/release/nx-connect`, or `target\release\nx-connect.exe` on Windows. If it can't access the console over USB, see [Troubleshooting](README.md#troubleshooting).
+The app is `target/release/nx-connect`, or `target\release\nx-connect.exe` on Windows. To use your build as `nx-connect` from any folder, run `cargo install --path . --locked`. If it can't access the console over USB, see [Troubleshooting](README.md#troubleshooting).
 
 ### Switch module
 
@@ -58,11 +58,11 @@ The files for the SD card are in `switch/build/sd/`. Follow the [installation in
 3. For hardware tests, use a backed-up emuMMC and keep independent SD access available. Start with `status` and a screenshot. Use disposable files for transfer tests. Verify hashes before rebooting and the running build afterward.
 4. Describe what you tested and what remains unverified. Separate a command acknowledgment from a confirmed outcome. If a connection drops, inspect the device before retrying writes, reboots or controller input.
 
-## Release bundles
+## Releases
 
-Run the Release workflow manually to build a test bundle without publishing. Check the ZIP on each platform before pushing a release tag. The tag must match the package version in `Cargo.toml`, prefixed with `v`. Use a new version for each release.
+Run the Release workflow manually to build the release and try the installers without publishing. `packaging/bundle.sh` makes four ZIPs: one app per OS and the Switch module, plus `SHA256SUMS`. `install.sh` and `install.ps1` download the latest published ones. Check the ZIPs before pushing a release tag. The tag must match the package version in `Cargo.toml`, prefixed with `v`. Use a new version for each release.
 
-The source bundle includes the locked Rust dependencies. From its root, run `cargo build --offline --release --locked` with the build tools above. To modify and relink libusb, copy `vendor/libusb1-sys-*` to `libusb1-sys`, edit its `libusb/` sources, then run `cargo build --offline --release --config 'patch.crates-io.libusb1-sys.path="libusb1-sys"'`.
+The source for each release is its Git tag, with dependencies locked in `Cargo.lock`. To modify and relink libusb, run `cargo vendor --locked --versioned-dirs`, copy `vendor/libusb1-sys-*` to `libusb1-sys`, edit its `libusb/` sources, then run `cargo build --release --config 'patch.crates-io.libusb1-sys.path="libusb1-sys"'`.
 
 ## License
 
