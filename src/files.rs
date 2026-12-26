@@ -296,8 +296,11 @@ pub(crate) fn save_backup(current: &NamedTempFile, ext: &str) -> HostResult<Path
 fn replaceable(remote: &str) -> bool {
     let path = remote.to_ascii_lowercase();
     let under = |root: &str| path == root || path.starts_with(&format!("{root}/"));
+    let top = path[1..].split('/').next().unwrap_or_default();
+    // FAT also accepts short names, so /ATMOSP~1 is /atmosphere.
+    let short = top.split_once('~').is_some_and(|(_, n)| n.starts_with(|c: char| c.is_ascii_digit()));
     ["/switchroot", "/bootloader/ini", "/efi"].into_iter().any(under)
-        || !["/atmosphere", "/bootloader", "/emummc", "/nintendo", "/payload.bin", "/hbmenu.nro"]
+        || !short && !["/atmosphere", "/bootloader", "/emummc", "/nintendo", "/payload.bin", "/hbmenu.nro"]
             .into_iter()
             .any(under)
 }
@@ -393,7 +396,7 @@ mod tests {
 
     #[test]
     fn replacement_never_targets_boot_critical_files() {
-        for path in [
+        for path in ["/ATMOSP~1/package3", "/BOOTLO~1/ini/w.ini", 
             "/atmosphere/package3", "/ATMOSPHERE/x", "/bootloader/hekate_ipl.ini",
             "/bootloader/sys/nyx.bin", "/payload.bin", "/emuMMC/RAW1/00", "/Nintendo/x",
         ] {

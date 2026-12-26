@@ -71,7 +71,10 @@ static bool protected_path(const char *path) {
         "/atmosphere", "/bootloader", "/emuMMC", "/Nintendo",
         "/switchroot", "/EFI", "/payload.bin", "/hbmenu.nro"
     };
-    return under(path, roots, sizeof roots / sizeof *roots);
+    // FAT also accepts short names, so /ATMOSP~1 is /atmosphere.
+    const char *tilde = strchr(path, '~');
+    return under(path, roots, sizeof roots / sizeof *roots) ||
+           (tilde && tilde < path + 1 + strcspn(path + 1, "/") && tilde[1] >= '0' && tilde[1] <= '9');
 }
 
 // Port boot files may be replaced. Anything Atmosphere or Hekate needs to start may not.

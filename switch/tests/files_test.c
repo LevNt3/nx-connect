@@ -193,7 +193,8 @@ int main(void) {
     const char *protected[] = {
         "/atmosphere/package3", "/ATMOSPHERE/package3", "/bootloader/hekate_ipl.ini",
         "/bootloader/update.bin", "/bootloader/sys/nyx.bin", "/payload.bin", "/hbmenu.nro",
-        "/emuMMC/emummc.ini", "/Nintendo/x", MODULE_FILE
+        "/emuMMC/emummc.ini", "/Nintendo/x", MODULE_FILE,
+        "/ATMOSP~1/package3", "/bootlo~1/hekate_ipl.ini", "/BOOTLO~1/ini/w.ini"
     };
     for (size_t i = 0; i < sizeof protected / sizeof *protected; i++) CHECK(replace(protected[i]) == PROTECTED);
     CHECK(replace("/switchroot/../atmosphere/package3") == INVALID);
@@ -205,6 +206,9 @@ int main(void) {
     CHECK(control(MKDIR, 0, blocked, strlen(blocked)) == PROTECTED);
     CHECK(control(REMOVE, 0, folder, strlen(folder)) == PROTECTED && !access(host(folder), F_OK));
     CHECK(control(REMOVE, 0, "/switchroot", 11) == PROTECTED);
+    CHECK(control(REMOVE, 0, "/ATMOSP~1/x", 11) == PROTECTED);
+    CHECK(control(MKDIR, 0, "/demo~1", 7) == PROTECTED);
+    CHECK(control(MKDIR, 0, "/demo~a", 7) == 0);
 
     put_old(file);
     CHECK(send_new(PUT, file, false, sizeof new_data) == EXISTS && IS_OLD(file)); // upload never overwrites

@@ -37,7 +37,7 @@ jobs:
           missing = used - allowed
           assert used and not missing, f"Missing SVCs in npdm.json: {[hex(x) for x in missing]}"
           nsp = Path("switch/build/sd/atmosphere/contents/420000004e584301/exefs.nsp").read_bytes()
-          assert nsp.startswith(b"PFS0") and 512 <= len(nsp) <= 524288, len(nsp)
+          assert nsp.startswith(b"PFS0") and 512 <= len(nsp) <= 520192, len(nsp)
           print(f"Switch NSP OK: {len(nsp)} bytes, build_id={nsp[160:180].hex()}")
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
