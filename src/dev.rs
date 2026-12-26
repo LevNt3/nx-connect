@@ -802,7 +802,12 @@ fn can_unlock(cfg: &BootConfig, plan: &RebootPlan) -> bool {
 }
 
 fn check_boot_unlock(tx: &mut Transfer) -> HostResult<Value> {
-    let [presses] = *tx.control(BOOT_INPUT, 0, &[])? else {
+    // USB can be back well before the unlock ends. The module waits up to 25 seconds per request.
+    let mut report = tx.control(BOOT_INPUT, 0, &[]).map(<[u8]>::to_vec);
+    if report.as_ref().is_err_and(|e| e.to_string().contains("startup unlock")) {
+        report = tx.control(BOOT_INPUT, 0, &[]).map(<[u8]>::to_vec);
+    }
+    let [presses] = report?[..] else {
         return Err("invalid boot input report".into());
     };
     // Only observe. The module owns all input for this reboot.

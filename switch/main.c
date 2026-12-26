@@ -46,11 +46,11 @@ int main(void) {
     setsysExit();
     if (R_FAILED(rc)) return 1;
     hosversionSet(MAKEHOSVERSION(g_fw.major, g_fw.minor, g_fw.micro));
-    if (g_model == SetSysProductModel_Iowa) boot_unlock();
 
     const UsbCommsInterfaceInfo iface = {0xff, 0x4e, 0x58};
     if (R_FAILED(usbCommsInitializeEx(1, &iface, 0x057e, 0x3000))) return 1;
     lan_init(g_model, g_fw.major, g_fw.minor, g_fw.micro);
+    if (g_model == SetSysProductModel_Iowa) boot_unlock_start();
 
     // Dedicated USB receive buffer so idle usb:ds DMA never pins or clobbers io_buf[0].
     static u8 usb_ctrl[CONTROL_SIZE] __attribute__((aligned(4096)));

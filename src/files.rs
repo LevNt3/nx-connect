@@ -44,7 +44,7 @@ fn parse_reply<'a>(req: &[u8], reply: &'a [u8]) -> HostResult<&'a [u8]> {
         0xff000004 => return Err("not enough free space on SD card".into()),
         0xff000005 => return Err("protected SD path".into()),
         0xff000006 => {
-            return Err("active application or transfer. Close it before proceeding".into());
+            return Err("an application, transfer or startup unlock is active. Close it or wait, then retry".into());
         }
         0xff000007 => {
             return Err("V2 model or reviewed emuMMC boot configuration did not match".into());

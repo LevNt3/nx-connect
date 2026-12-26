@@ -33,6 +33,28 @@ static Result idle(void) {
     return rc == 0x20f ? 0 : R_SUCCEEDED(rc) ? BUSY : rc;
 }
 
+static bool home_started(void) {
+    if (R_FAILED(pmdmntInitialize())) return false;
+    u64 pid;
+    Result rc = pmdmntGetProcessId(&pid, 0x0100000000001000ULL);
+    pmdmntExit();
+    return R_SUCCEEDED(rc);
+}
+
+static u8 boot_presses;
+static bool unlocking;
+static u64 unlock_start;
+static Thread unlock_thread;
+static alignas(0x1000) u8 unlock_stack[0x10000];
+
+static bool unlock_running(void) {
+    return __atomic_load_n(&unlocking, __ATOMIC_ACQUIRE);
+}
+
+static bool unlock_within(u64 seconds) {
+    return armTicksToNs(armGetSystemTick() - unlock_start) < seconds * 1000000000ULL;
+}
+
 static u8 hdls_work[4096] __attribute__((aligned(4096)));
 static bool pad_ready;
 static HiddbgHdlsSessionId pad_session;
@@ -180,7 +202,7 @@ static Result restart(I2cSession *s, u8 reason, u8 idx, u8 list) {
 }
 
 static Result reboot(u8 reason, u8 idx, u8 list) {
-    pad_detach();
+    if (!unlock_running()) pad_detach();
     TRY(spsmInitialize());
     Result rc = i2cInitialize();
     if (R_SUCCEEDED(rc)) {
@@ -220,18 +242,19 @@ static Result verify(FsFileSystem *sd, const char *name, const u8 *expected, boo
     snprintf(path, sizeof path, "%s", name);
     FsFile file;
     TRY(fsFsOpenFile(sd, path, FsOpenMode_Read, &file));
+    // Use the idle transfer buffers past the request. A stuck capture may still own jpeg.
+    u8 *data = (u8 *)io_buf + CONTROL_SIZE;
     s64 size = 0;
     Result rc = fsFileGetSize(&file, &size);
-    if (R_SUCCEEDED(rc) && (size <= 0 || size > (s64)sizeof jpeg)) rc = BAD_IMAGE;
-    // Reuse the idle capture buffer for packages larger than a transfer chunk.
+    if (R_SUCCEEDED(rc) && (size <= 0 || size > (s64)(sizeof io_buf - CONTROL_SIZE))) rc = BAD_IMAGE;
     u64 got = 0;
-    if (R_SUCCEEDED(rc)) rc = fsFileRead(&file, 0, jpeg, size, 0, &got);
+    if (R_SUCCEEDED(rc)) rc = fsFileRead(&file, 0, data, size, 0, &got);
     fsFileClose(&file);
     if (R_FAILED(rc)) return rc;
-    if (got != (u64)size || (package && !nx_package(jpeg, got))) return BAD_IMAGE;
+    if (got != (u64)size || (package && !nx_package(data, got))) return BAD_IMAGE;
     Sha256Context sha;
     sha256ContextCreate(&sha);
-    sha256ContextUpdate(&sha, jpeg, got);
+    sha256ContextUpdate(&sha, data, got);
     u8 hash[32];
     sha256ContextGetHash(&sha, hash);
     return memcmp(hash, expected, 32) ? BAD_IMAGE : 0;
@@ -296,9 +319,10 @@ static bool consume_unlock(FsFileSystem *sd) {
            now >= issued && now - issued <= 120;
 }
 
-static u8 boot_presses;
-
-void boot_unlock(void) {
+static void boot_unlock(void) {
+    // Earlier, a capture can catch the display services half started, and a service
+    // that is not registered yet would block service lookups for USB requests too.
+    while (!home_started() && unlock_within(30)) svcSleepThread(250000000);
     if (R_FAILED(fsInitialize())) return;
     FsFileSystem sd;
     bool armed = false;
@@ -309,13 +333,13 @@ void boot_unlock(void) {
     fsExit();
     if (!armed) return;
 
-    // Run before either transport starts, with exclusive use of capture and HID.
-    u64 start = armGetSystemTick();
+    // dev_request keeps capture and HID free for this thread until it finishes.
     bool previous = false;
-    while (armTicksToNs(armGetSystemTick() - start) < 30000000000ULL) {
+    while (unlock_within(30)) {
         bool locked = R_SUCCEEDED(capture()) && lock_screen(jpeg, jpeg_size);
         if (previous && locked) {
-            if (R_SUCCEEDED(idle()) && R_SUCCEEDED(tap_four())) boot_presses = 4;
+            // A capture that returns late must not press buttons on whatever is open by then.
+            if (R_SUCCEEDED(idle()) && unlock_within(35) && R_SUCCEEDED(tap_four())) boot_presses = 4;
             return;
         }
         previous = locked;
@@ -323,8 +347,30 @@ void boot_unlock(void) {
     }
 }
 
+static void unlock_worker(void *arg) {
+    (void)arg;
+    boot_unlock();
+    __atomic_store_n(&unlocking, false, __ATOMIC_RELEASE);
+}
+
+// Its own thread, so a hung capture during startup cannot keep USB offline.
+void boot_unlock_start(void) {
+    unlock_start = armGetSystemTick();
+    unlocking = true;
+    if (R_FAILED(threadCreate(&unlock_thread, unlock_worker, NULL, unlock_stack, sizeof unlock_stack, 45, 3)) ||
+        R_FAILED(threadStart(&unlock_thread)))
+        unlocking = false;
+}
+
 Result dev_request(FsFileSystem *sd, u8 *p, u32 len, u32 *out) {
     const u8 op = p[28];
+    if (op == BOOT_INPUT) {
+        // Stay below the 30 second host timeout.
+        for (int i = 0; i < 250 && unlock_running(); ++i) svcSleepThread(100000000);
+    }
+    // A stuck unlock must not block repairing or restarting the console.
+    if (op != BUILD_ID && unlock_running() &&
+        ((op != INSTALL && op != REBOOT) || unlock_within(45))) return BUSY;
     if (op == INPUT) return pad_input(p + 32, len);
     if (op == REBOOT) {
         if (len != 0 && len != 3 && len != 4) return BAD_IMAGE;
