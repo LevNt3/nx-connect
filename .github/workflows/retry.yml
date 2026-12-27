@@ -1,0 +1,28 @@
+name: Retry when GitHub has no free machine
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  retry:
+    # GitHub cancels a job that waited 15 minutes for a machine. The run then counts as failed.
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 6
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ github.event.workflow_run.id }}
+        run: |
+          jobs=$(gh run view "$RUN" --json jobs --jq '.jobs[] | .conclusion + " " + .name')
+          echo "$jobs"
+          if echo "$jobs" | grep -q '^failure '; then
+            echo "A job really failed, so not retrying."
+          else
+            gh run rerun "$RUN" --failed
+          fi

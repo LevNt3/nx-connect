@@ -60,7 +60,7 @@ The files for the SD card are in `switch/build/sd/`. Follow the [installation in
 
 ## Releases
 
-Run the Release workflow manually to build the release and try the installers without publishing. `packaging/bundle.sh` makes four ZIPs: one app per OS and the Switch module, plus `SHA256SUMS`. `install.sh` and `install.ps1` download the latest published ones. Check the ZIPs before pushing a release tag. The tag must match the package version in `Cargo.toml`, prefixed with `v`. Use a new version for each release.
+Run the Release workflow manually to build the release and try the installers without publishing. If GitHub has no free machine for a job, the run restarts by itself up to five times. `packaging/bundle.sh` makes four ZIPs: one app per OS and the Switch module, plus `SHA256SUMS`. `install.sh` and `install.ps1` download the latest published ones. Check the ZIPs before pushing a release tag. The tag must match the package version in `Cargo.toml`, prefixed with `v`. Use a new version for each release.
 
 The source for each release is its Git tag, with dependencies locked in `Cargo.lock`. To modify and relink libusb, run `cargo vendor --locked --versioned-dirs`, copy `vendor/libusb1-sys-*` to `libusb1-sys`, edit its `libusb/` sources, then run `cargo build --release --config 'patch.crates-io.libusb1-sys.path="libusb1-sys"'`.
 

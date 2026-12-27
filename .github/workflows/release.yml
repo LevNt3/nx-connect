@@ -83,7 +83,7 @@ jobs:
           path: target/release/nx-connect.exe
 
   host-macos:
-    runs-on: macos-latest
+    runs-on: namespace-profile-macos
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
@@ -93,8 +93,7 @@ jobs:
       - run: rustup default stable
       - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - run: cargo test --locked
-      - run: cargo build --release --locked --target aarch64-apple-darwin
-      - run: cargo build --release --locked --target x86_64-apple-darwin
+      - run: cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
       - name: Create universal macOS binary
         run: |
           mkdir -p dist-macos
@@ -104,6 +103,12 @@ jobs:
             -output dist-macos/nx-connect
           chmod +x dist-macos/nx-connect
           lipo -info dist-macos/nx-connect
+      # Here instead of in try-installers, because waiting for a second free Mac can take an hour.
+      - name: Try the installer
+        run: |
+          mkdir try
+          (cd dist-macos && zip -q ../try/nx-connect-macos.zip nx-connect)
+          packaging/try-install.sh try
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: host-macos
@@ -128,6 +133,8 @@ jobs:
           fi
           packaging/bundle.sh
           ls -lh dist/
+          # try-installers has no Mac, so check that install.sh will find the app in this ZIP.
+          unzip -Z dist/nx-connect-macos.zip nx-connect | grep '^-rwx'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-bundle
@@ -137,7 +144,7 @@ jobs:
     needs: package
     strategy:
       matrix:
-        os: [ubuntu-22.04, macos-latest, windows-latest]
+        os: [ubuntu-22.04, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -147,16 +154,9 @@ jobs:
         with:
           name: release-bundle
           path: dist
-      # Installs the new ZIPs from a local server, twice because updating uses the same line.
-      # Without arguments the app prints its usage.
       - if: runner.os != 'Windows'
-        run: |
-          python3 -m http.server -d dist 8000 & sleep 3
-          sed 's#https://github.com/.*/download#http://localhost:8000#' install.sh > try.sh
-          grep localhost try.sh
-          sh < try.sh
-          sh < try.sh
-          cd / && nx-connect 2>&1 | grep usage:
+        run: packaging/try-install.sh dist
+      # The same as try-install.sh, for install.ps1.
       - if: runner.os == 'Windows'
         shell: powershell
         run: |
