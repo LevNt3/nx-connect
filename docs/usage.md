@@ -82,6 +82,8 @@ For MCP set `NX_BUILD` to the trusted package path at server launch. Update, reb
 2. After successful verification, request reboot. Allow over 120 seconds for the MCP call. For an emuMMC reboot, the CLI and MCP request one local unlock unless you pass `--no-unlock` or `unlock: false`. On builds with `boot_unlock: true`, the Switch consumes a single-use SD request (expires after 120 seconds) once the HOME menu is running. It looks for two consecutive dark-theme lock screens for up to 30 seconds, checks for an active game and sends four A presses once if idle. The host checks the running build, reads the button count and checks HOME without sending more input. Older modules use host-side detection. A normal power-on without a pending request does not send input. While the unlock runs, screenshots and input are refused. If it ever hangs, USB keeps working, and after 45 seconds you can update or reboot as usual.
 3. For manual wakes, run `unlock --yes` (or `unlock --yes --wait` / MCP `wait: true` to wait up to 25 s for USB + lock screen). Inspect a fresh screenshot before testing if `home_verified` is false. A console left on the lock screen soon falls asleep and shows a black screenshot. Run `input HOME`, then unlock right away.
 
+Starting with module 0.3.3, a stalled screenshot times out after about 5 seconds. You can then check status and copy logs if the system is still responsive. Further screenshots fail immediately until the first capture finishes. A system-wide freeze may still require a restart.
+
 If an operation times out, inspect the console and installed file before retrying. Power loss between renames or a bad build can leave NX Connect unavailable. Restore the previous `exefs.nsp` via Hekate UMS or an SD reader. There is no automatic crash recovery.
 
 ## Virtual controller
@@ -107,6 +109,8 @@ nx-connect titles
 nx-connect install ./game.nsz
 nx-connect install --nand ./update.nsp
 ```
+
+`titles` lists every installed game. Update both the app and module to 0.3.3 or later for lists longer than 128. With an older module, the new app reports `"truncated": true` when it reaches 128.
 
 MCP exposes `title_list` and `game_install` (`{"local":"game.nsz","storage":"sd","confirm":true}` relative to `NX_FILES`).
 

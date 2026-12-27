@@ -58,6 +58,9 @@ fn parse_reply<'a>(req: &[u8], reply: &'a [u8]) -> HostResult<&'a [u8]> {
         0xff00000c => return Err("required NCA missing from Switch content storage".into()),
         0xff00000d => return Err("Switch ticket import (ES) failed".into()),
         0xff00000e => return Err("Switch application record registration (NS) failed".into()),
+        0xff00000f => {
+            return Err("the Switch did not finish a screenshot, so its graphics may have frozen. Other commands still work. If the screen stays frozen, hold POWER for 12 seconds".into());
+        }
         0x202 => return Err("SD path not found".into()),
         0x402 => return Err("SD destination already exists".into()),
         _ => return Err(format!("Switch filesystem error 0x{rc:08x}").into()),

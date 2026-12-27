@@ -6,12 +6,12 @@ CC := aarch64-none-elf-gcc
 .PHONY: all test
 all: $(OUT)/exefs.nsp
 
-$(OUT)/exefs.nsp: main.c files.c dev.c install.c lan.c lock.c dev.h files.h install.h lan.h npdm.json package.py Makefile
+$(OUT)/exefs.nsp: main.c files.c dev.c install.c lan.c lock.c screen.c dev.h files.h install.h lan.h screen.h npdm.json package.py Makefile
 	mkdir -p build/exefs $(OUT)/flags
 	$(CC) -Os -Wall -Wextra -Werror -fPIE -ffunction-sections -fdata-sections \
 		-march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -D__SWITCH__ \
 		-I$(DEVKITPRO)/portlibs/switch/include -L$(DEVKITPRO)/portlibs/switch/lib -I$(LIBNX)/include -L$(LIBNX)/lib -specs=$(LIBNX)/switch.specs \
-		'-Wl,--defsym=nx_build_id=ADDR(.note.gnu.build-id)+16' main.c files.c dev.c install.c lan.c lock.c -ljpeg -lnx -o build/nx-connect.elf
+		'-Wl,--defsym=nx_build_id=ADDR(.note.gnu.build-id)+16' main.c files.c dev.c install.c lan.c lock.c screen.c -ljpeg -lnx -o build/nx-connect.elf
 	elf2nso build/nx-connect.elf build/exefs/main
 	npdmtool npdm.json build/exefs/main.npdm
 	python3 package.py $@
@@ -23,3 +23,5 @@ test:
 	mkdir -p build
 	cc -std=gnu11 -Wall -Wextra -Werror -Itests tests/files_test.c files.c -o build/files_test
 	build/files_test
+	cc -std=gnu11 -Wall -Wextra -Werror -pthread -Itests tests/screen_test.c screen.c -o build/screen_test
+	build/screen_test

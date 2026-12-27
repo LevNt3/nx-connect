@@ -37,7 +37,7 @@ fn decode(request: &[u8; 16], reply: &[u8], transport: &str, address: Option<Str
         "development":reply[23]>=1, "controller":reply[23]>=2, "install":reply[23]>=3,
         "boot_select":reply[23]>=4, "lan_support":reply[23]>=5,
         "unlock_request":reply[23]>=6, "boot_unlock":reply[23]>=7, "lan_discovery":reply[23]>=8,
-        "file_replace":reply[23]>=9
+        "file_replace":reply[23]>=9, "title_pages":reply[23]>=10
     });
     if let Some(addr) = address {
         obj["address"] = json!(addr);
@@ -765,6 +765,9 @@ mod tests {
         assert_eq!(decode(req, &reply, "usb", None).unwrap()["file_replace"], false);
         reply[23] = 9;
         assert_eq!(decode(req, &reply, "usb", None).unwrap()["file_replace"], true);
+        assert_eq!(decode(req, &reply, "usb", None).unwrap()["title_pages"], false);
+        reply[23] = 10;
+        assert_eq!(decode(req, &reply, "usb", None).unwrap()["title_pages"], true);
         reply[21] = 0;
         reply[23] = 0;
         assert!(decode(req, &reply[..23], "usb", None).is_err());

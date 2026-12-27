@@ -1,5 +1,7 @@
-// Host stand-in for the parts of libnx that files.c uses.
+// Host stand-in for the parts of libnx that files.c and screen.c use.
 #pragma once
+#include <pthread.h>
+#include <stdalign.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -55,3 +57,20 @@ Result usbCommsGetReadResult(u32 urb, u32 *got, u32 iface);
 Result usbCommsWriteAsync(const void *buf, size_t n, u32 *urb, u32 iface);
 Result usbCommsGetWriteResult(u32 urb, u32 *sent, u32 iface);
 size_t usbCommsWrite(const void *buf, size_t n);
+
+typedef pthread_mutex_t Mutex;
+typedef pthread_cond_t CondVar;
+typedef pthread_t Thread;
+typedef enum { ViLayerStack_Lcd, ViLayerStack_Default } ViLayerStack;
+#define CAPSSC_JPEG_BUFFER_SIZE 0x80000
+#define mutexLock pthread_mutex_lock
+#define mutexUnlock pthread_mutex_unlock
+#define condvarWait pthread_cond_wait
+#define condvarWakeAll pthread_cond_broadcast
+Result condvarWaitTimeout(CondVar *c, Mutex *m, u64 ns);
+Result threadCreate(Thread *t, void (*entry)(void *), void *arg, void *stack, size_t size, int prio, int cpu);
+Result threadStart(Thread *t);
+Result threadClose(Thread *t);
+Result capsscInitialize(void);
+void capsscExit(void);
+Result capsscCaptureJpegScreenShot(u64 *size, void *buf, size_t max, ViLayerStack stack, s64 timeout);

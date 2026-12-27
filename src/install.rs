@@ -577,24 +577,57 @@ pub fn install_title(path: &Path, storage: Storage) -> HostResult<Value> {
 
 pub fn list_titles() -> HostResult<Value> {
     let mut tx = open_installer()?;
-    let body = tx.control(INST_LIST, 0, &[])?;
-    if !body.len().is_multiple_of(16) {
-        return Err("invalid title list reply".into());
+    let paged = tx.usb.status()?["title_pages"] == true;
+    collect_titles(paged, |data| Ok(tx.control(INST_LIST, 0, data)?.to_vec()))
+}
+
+fn collect_titles(paged: bool, mut page: impl FnMut(&[u8]) -> HostResult<Vec<u8>>) -> HostResult<Value> {
+    let mut titles = Vec::new();
+    let mut body = page(&[])?;
+    while !body.is_empty() {
+        if !body.len().is_multiple_of(16) {
+            return Err("invalid title list reply".into());
+        }
+        for rec in body.chunks_exact(16) {
+            let id = u64::from_le_bytes(rec[0..8].try_into()?);
+            titles.push(json!({
+                "title_id": format!("{id:016x}"),
+                "record_type": rec[8]
+            }));
+        }
+        if !paged {
+            break;
+        }
+        body = page(&(titles.len() as u32).to_le_bytes())?;
     }
-    let mut titles = Vec::with_capacity(body.len() / 16);
-    for rec in body.chunks_exact(16) {
-        let id = u64::from_le_bytes(rec[0..8].try_into()?);
-        titles.push(json!({
-            "title_id": format!("{id:016x}"),
-            "record_type": rec[8]
-        }));
-    }
-    Ok(json!({"count": titles.len(), "titles": titles}))
+    // Modules before 0.3.3 stop at 128 without saying so.
+    let truncated = !paged && titles.len() == 128;
+    Ok(json!({"count": titles.len(), "truncated": truncated, "titles": titles}))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_titles_past_the_first_page() {
+        let serve = |total: usize| {
+            move |data: &[u8]| -> HostResult<Vec<u8>> {
+                let first = if data.is_empty() { 0 } else { u32::from_le_bytes(data.try_into()?) as usize };
+                let ids = (first..total).take(128);
+                Ok(ids.flat_map(|i| [(i as u64).to_le_bytes(), [3, 0, 0, 0, 0, 0, 0, 0]].concat()).collect())
+            }
+        };
+        for total in [0, 1, 128, 129, 300] {
+            let all = collect_titles(true, serve(total)).unwrap();
+            assert_eq!((&all["count"], &all["truncated"]), (&json!(total), &json!(false)));
+            let ids: Vec<_> = all["titles"].as_array().unwrap().iter().map(|t| t["title_id"].clone()).collect();
+            assert_eq!(ids, (0..total).map(|i| json!(format!("{i:016x}"))).collect::<Vec<_>>());
+            let old = collect_titles(false, serve(total)).unwrap();
+            assert_eq!((&old["count"], &old["truncated"]), (&json!(total.min(128)), &json!(total >= 128)));
+        }
+        assert!(collect_titles(true, |_| Ok(vec![0; 17])).is_err());
+    }
 
     fn zstd_raw_frame(data: &[u8]) -> Vec<u8> {
         // Minimal valid Zstd frame containing a single uncompressed raw block.

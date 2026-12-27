@@ -468,11 +468,13 @@ static Result commit_cnmt(const u8 *data, u32 len, u8 *reply, u32 *out) {
     return 0;
 }
 
-static Result list_titles(u8 *reply, u32 *out) {
+#define TITLE_PAGE 128
+
+static Result list_titles(s32 first, u8 *reply, u32 *out) {
     TRY(nsInitialize());
-    NsApplicationRecord recs[128];
+    NsApplicationRecord recs[TITLE_PAGE];
     s32 count = 0;
-    Result rc = nsListApplicationRecord(recs, 128, 0, &count);
+    Result rc = nsListApplicationRecord(recs, TITLE_PAGE, first, &count);
     nsExit();
     if (R_FAILED(rc)) return rc;
     u32 pos = 0;
@@ -497,8 +499,12 @@ Result install_request(u8 *p, u32 len, u32 *out) {
     if (op == INST_TICKET) return import_ticket(p + 32, len);
     if (op == INST_CNMT) return commit_cnmt(p + 32, len, p + 24, out);
     if (op == INST_LIST) {
-        if (len) return INST_BAD;
-        return list_titles(p + 24, out);
+        // Hosts before 0.3.3 send no offset and read only the first page.
+        s32 first = 0;
+        if (len != 0 && len != sizeof first) return INST_BAD;
+        memcpy(&first, p + 32, len);
+        if (first < 0) return INST_BAD;
+        return list_titles(first, p + 24, out);
     }
     return INST_BAD;
 }

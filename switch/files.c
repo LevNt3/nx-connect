@@ -2,6 +2,7 @@
 #include "files.h"
 #include "install.h"
 #include "lan.h"
+#include "screen.h"
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>

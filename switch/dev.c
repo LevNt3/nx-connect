@@ -1,28 +1,10 @@
 #include "dev.h"
 #include "files.h"
-#include "lan.h"
+#include "screen.h"
 #include <stdio.h>
 #include <string.h>
 
 #define TRY(call) do { Result result = (call); if (R_FAILED(result)) return result; } while (0)
-
-static u8 jpeg[CAPSSC_JPEG_BUFFER_SIZE] __attribute__((aligned(4096)));
-static u64 jpeg_size;
-
-static Result capture(void) {
-    TRY(capsscInitialize());
-    Result rc = capsscCaptureJpegScreenShot(&jpeg_size, jpeg, sizeof jpeg,
-                                           ViLayerStack_Default, 1000000000);
-    if (R_FAILED(rc))
-        rc = capsscCaptureJpegScreenShot(&jpeg_size, jpeg, sizeof jpeg, ViLayerStack_Lcd, 1000000000);
-    capsscExit();
-    if (R_SUCCEEDED(rc) && (!jpeg_size || jpeg_size > sizeof jpeg)) return BAD_IMAGE;
-    return rc;
-}
-
-void send_screen(void) {
-    io_write_all(jpeg, jpeg_size);
-}
 
 static Result idle(void) {
     TRY(pmdmntInitialize());
