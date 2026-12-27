@@ -22,7 +22,7 @@ const BOOT_INPUT: u8 = 25;
 fn open() -> HostResult<Transfer> {
     let tx = Transfer::open(true)?;
     if tx.usb.status()?["development"] != true {
-        return Err("install Phase 2.5 on the V2 first".into());
+        return Err("this needs a Switch V2 with an up-to-date NX Connect".into());
     }
     Ok(tx)
 }
@@ -622,7 +622,8 @@ fn parse_hekate_ini(
 fn read_sd_text(tx: &mut Transfer, path: &str) -> HostResult<String> {
     let tmp = NamedTempFile::new()?;
     tx.copy(path, tmp.reopen()?, false, 0)?;
-    Ok(fs::read_to_string(tmp.path())?)
+    // Comments may use another encoding. Hekate does not care, so neither do we.
+    Ok(String::from_utf8_lossy(&fs::read(tmp.path())?).into_owned())
 }
 
 fn discover_boot_config(tx: &mut Transfer) -> HostResult<BootConfig> {
@@ -729,9 +730,9 @@ fn resolve_reboot_target(cfg: &BootConfig, target: Option<&str>) -> HostResult<R
                 expect_nx_connect: false,
             });
         }
-        let matched: Vec<&BootEntry> = if let Some((l, i)) = q.split_once(':') {
-            let list: u8 = l.parse()?;
-            let idx: u16 = i.parse()?;
+        let matched: Vec<&BootEntry> = if let Some((Ok(list), Ok(idx))) =
+            q.split_once(':').map(|(l, i)| (l.parse::<u8>(), i.parse::<u16>()))
+        {
             cfg.entries
                 .iter()
                 .filter(|e| e.autoboot_list == list && e.autoboot_idx == idx)
@@ -831,7 +832,7 @@ pub fn reboot(target: Option<&str>, auto_unlock: bool) -> HostResult<Value> {
     let cfg = discover_boot_config(&mut tx)?;
     let plan = resolve_reboot_target(&cfg, target)?;
     if !boot_select && (plan.reason != 1 || plan.idx != 1 || plan.list != 0) {
-        return Err("update NX Connect to Phase 3 before selecting non-default boot targets".into());
+        return Err("update NX Connect on the Switch to choose what it starts".into());
     }
     let expected = if plan.expect_nx_connect {
         Some(package_id(&fs::read(installed(&mut tx)?.path())?)?)
@@ -1035,6 +1036,8 @@ payload=bootloader/payloads/uefi.bin
 
         assert!(resolve_reboot_target(&cfg, Some("atmosphere")).is_err()); // ambiguous
         assert!(resolve_reboot_target(&cfg, Some("missing")).is_err());
+        let named = resolve_reboot_target(&cfg, Some("CFW: none")).unwrap_err();
+        assert!(named.to_string().contains("no Hekate boot entry"));
     }
 
     #[test]

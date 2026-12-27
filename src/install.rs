@@ -446,6 +446,10 @@ fn stream_nca_entry(
             sent += n as u64;
         }
         let hash = sha.finalize();
+        // A content ID is the first half of the file's own hash.
+        if hash[..16] != cid {
+            return Err(format!("{} is damaged or was modified, so it was not installed", entry.name).into());
+        }
         tx.control(INST_NCA_DONE, 0, &hash)?;
         Ok(())
     })();

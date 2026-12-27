@@ -305,7 +305,7 @@ impl LanLink {
 
 fn query_lan_info(tx: &mut Transfer) -> HostResult<Value> {
     if tx.usb.status()?["lan_support"] != true {
-        return Err("update NX Connect to Phase 4 for LAN support".into());
+        return Err("update NX Connect on the Switch for Wi-Fi support".into());
     }
     let body = tx.control(LAN_INFO, 0, &[])?;
     if body.len() != 8 {

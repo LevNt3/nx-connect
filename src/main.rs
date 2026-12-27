@@ -11,7 +11,8 @@ use rusb::{Direction, TransferType};
 use serde_json::{Value, json};
 use std::{
     error::Error,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    path::{Path, PathBuf},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 type HostResult<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -105,8 +106,24 @@ fn connect_usb() -> HostResult<Option<UsbRaw>> {
     let Some((device, interface, input, output)) = found else {
         return Ok(None);
     };
-    let handle = device.open()?;
-    handle.claim_interface(interface)?;
+    let handle = device.open().map_err(|e| -> Box<dyn Error + Send + Sync> {
+        match e {
+            rusb::Error::Access => "no permission to use the Switch over USB. See Troubleshooting in the README".into(),
+            rusb::Error::NotSupported => "the Switch has no WinUSB driver yet. See Troubleshooting in the README".into(),
+            _ => e.into(),
+        }
+    })?;
+    // Only one command can use the Switch at a time. AI assistants often send several at once.
+    let start = Instant::now();
+    while let Err(e) = handle.claim_interface(interface) {
+        if e != rusb::Error::Busy {
+            return Err(e.into());
+        }
+        if start.elapsed() > Duration::from_secs(10) {
+            return Err("another program is using the Switch. Wait for it to finish or close it".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
     Ok(Some(UsbRaw {
         handle,
         input,
@@ -179,7 +196,38 @@ impl Usb {
             Usb::Lan(l) => l.exchange(req, reply, timeout),
         }
     }
+    // If an earlier command quit before reading its reply, the Switch still waits to send it
+    // and accepts nothing new. Read and drop what it left behind, then ask again.
     fn status(&self) -> HostResult<Value> {
+        let Usb::Direct(u) = self else {
+            return self.probe();
+        };
+        for _ in 0..2 {
+            match self.probe() {
+                Err(e) if !matches!(e.downcast_ref(), Some(rusb::Error::NoDevice | rusb::Error::Io)) => {
+                    let mut junk = vec![0; files::STREAM_CHUNK];
+                    let start = Instant::now();
+                    while u.handle.read_bulk(u.input, &mut junk, Duration::from_millis(100)).is_ok() {
+                        if start.elapsed() > Duration::from_secs(10) {
+                            return Err("the Switch is still sending an interrupted download. Try again, or replug the cable".into());
+                        }
+                    }
+                    // Drop the interrupted transfer too, or the next command is refused as busy.
+                    let mut abort = Vec::new();
+                    files::build_control(&mut abort, &[0; 8], 0, files::ABORT, &[]);
+                    let _ = self.exchange(&abort, &mut junk, TIMEOUT);
+                }
+                done => return done,
+            }
+        }
+        self.probe().map_err(|e| match e.downcast_ref() {
+            Some(rusb::Error::Timeout) => {
+                "the Switch is not answering. It may be asleep or busy. Wake it and try again".into()
+            }
+            _ => e,
+        })
+    }
+    fn probe(&self) -> HostResult<Value> {
         let mut request = *b"NXSTAT01........";
         let id = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
         request[8..].copy_from_slice(&id.to_le_bytes());
@@ -211,20 +259,29 @@ struct ReplaceArgs {
     confirm: bool,
 }
 
+/// Resolve a tool's file name and keep it inside NX_FILES.
+fn shared_path(local: &str, exists: bool) -> HostResult<PathBuf> {
+    let root = std::env::var_os("NX_FILES").unwrap_or_else(|| "nx-files".into());
+    inside(Path::new(&root), local, exists)
+}
+
+fn inside(root: &Path, local: &str, exists: bool) -> HostResult<PathBuf> {
+    let root = root
+        .canonicalize()
+        .map_err(|e| format!("NX_FILES folder {}: {e}", root.display()))?;
+    let path = root.join(local);
+    let real = if exists { &path } else { path.parent().ok_or("missing parent")? }
+        .canonicalize()
+        .map_err(|e| format!("{local}: {e}"))?;
+    if !real.starts_with(root) || Path::new(local).is_absolute() {
+        return Err("outside NX_FILES".into());
+    }
+    Ok(if exists { real } else { path })
+}
+
 async fn copy_tool(args: CopyArgs, upload: bool) -> Result<String, String> {
     tokio::task::spawn_blocking(move || -> HostResult<Value> {
-        let root = std::env::var_os("NX_FILES").unwrap_or_else(|| "nx-files".into());
-        let root = std::fs::canonicalize(root)?;
-        let path = root.join(&args.local);
-        let checked = if upload {
-            path.canonicalize()?
-        } else {
-            path.parent().ok_or("missing parent")?.canonicalize()?
-        };
-        if !checked.starts_with(root) || std::path::Path::new(&args.local).is_absolute() {
-            return Err("outside NX_FILES".into());
-        }
-        files::transfer(upload, &path, &args.remote)
+        files::transfer(upload, &shared_path(&args.local, upload)?, &args.remote)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -338,7 +395,7 @@ impl Server {
         dev_job(|| {
             let path = std::env::var_os("NX_BUILD")
                 .ok_or("set NX_BUILD to the trusted NX Connect exefs.nsp")?;
-            dev::update(std::path::Path::new(&path))
+            dev::update(Path::new(&path))
         })
         .await
     }
@@ -413,18 +470,12 @@ impl Server {
             return Err("install requires confirm=true".into());
         }
         tokio::task::spawn_blocking(move || -> HostResult<Value> {
-            let root = std::env::var_os("NX_FILES").unwrap_or_else(|| "nx-files".into());
-            let root = std::fs::canonicalize(root)?;
-            let path = root.join(&args.local);
-            let checked = path.canonicalize()?;
-            if !checked.starts_with(root) || std::path::Path::new(&args.local).is_absolute() {
-                return Err("outside NX_FILES".into());
-            }
+            let path = shared_path(&args.local, true)?;
             let storage = match args.storage.as_deref() {
                 Some(s) => install::Storage::parse(s)?,
                 None => install::Storage::Sd,
             };
-            install::install_title(&checked, storage)
+            install::install_title(&path, storage)
         })
         .await
         .map_err(|e| e.to_string())?
@@ -484,13 +535,7 @@ impl Server {
             return Err("replacement requires confirm=true".into());
         }
         tokio::task::spawn_blocking(move || -> HostResult<Value> {
-            let root = std::env::var_os("NX_FILES").unwrap_or_else(|| "nx-files".into());
-            let root = std::fs::canonicalize(root)?;
-            let path = root.join(&args.local).canonicalize()?;
-            if !path.starts_with(root) || std::path::Path::new(&args.local).is_absolute() {
-                return Err("outside NX_FILES".into());
-            }
-            files::replace(&path, &args.remote)
+            files::replace(&shared_path(&args.local, true)?, &args.remote)
         })
         .await
         .map_err(|e| e.to_string())?
@@ -517,10 +562,65 @@ impl Server {
 #[tool_handler]
 impl ServerHandler for Server {}
 
+const USAGE: &str = "\
+usage: nx-connect COMMAND
+
+Console
+  status                                   show whether the Switch is connected
+  watch                                    print the status every second
+  screenshot NEW.jpg                       save what is on the screen
+  input STEP...                            press buttons, e.g. a, home, lstick:32767,0@500
+  detach                                   disconnect the virtual controller
+  unlock --yes [--wait]                    unlock the lock screen
+
+Files on the SD card (/SD is a path such as /switch/test.bin)
+  ls [/SD]                                 list a folder
+  push LOCAL /SD                           copy a file to the Switch
+  pull /SD LOCAL                           copy a file from the Switch
+  replace --yes LOCAL /SD                  overwrite a file, keeping a backup
+  mkdir /SD                                create a folder
+  mv /FROM /TO                             move or rename
+  rm --yes /SD                             delete a file or empty folder
+
+Games
+  titles                                   list installed titles
+  install [--sd|--nand] FILE               install an NSP, NSZ, XCI or XCZ file
+
+Restarting and updating
+  boot-entries                             list what the Switch can start
+  reboot --yes [--no-unlock] [TARGET]      restart, optionally into another entry
+  build-id                                 show the running NX Connect build
+  update EXEFS.NSP                         update NX Connect on the Switch
+
+Wi-Fi (experimental)
+  lan-status                               show the Wi-Fi settings
+  lan-setup CIDR[,CIDR...] [PORT] [IP]     set up Wi-Fi over USB
+  lan-host IP[:PORT]                       set the Switch address by hand
+
+AI assistants
+  mcp                                      run as an MCP server
+
+Guide: https://github.com/LevNt3/nx-connect/blob/main/docs/usage.md
+";
+
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> HostResult<()> {
+async fn main() -> std::process::ExitCode {
+    match run().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> HostResult<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        [cmd] if matches!(cmd.as_str(), "--help" | "-h" | "help") => print!("{USAGE}"),
+        [cmd] if matches!(cmd.as_str(), "--version" | "-V") => {
+            println!("nx-connect {}", env!("CARGO_PKG_VERSION"))
+        }
         [cmd] if cmd == "build-id" => println!("{}", dev::build()?),
         [cmd, path] if cmd == "screenshot" => {
             let data = dev::screenshot()?;
@@ -608,11 +708,9 @@ async fn main() -> HostResult<()> {
                 .waiting()
                 .await?;
         }
-        _ => {
-            return Err(
-                "usage: nx-connect status | watch | mcp | push LOCAL /SD | replace --yes LOCAL /SD | pull /SD LOCAL | ls [/SD] | mkdir /SD | mv /FROM /TO | rm --yes /SD | build-id | update EXEFS.NSP | boot-entries | reboot --yes [--no-unlock] [TARGET] | screenshot NEW.jpg | unlock --yes [--wait] | input STEP... | detach | install [--sd|--nand] FILE | titles | lan-status | lan-setup CIDR[,CIDR...] [PORT] [SWITCH_IP] | lan-host IP[:PORT]".into(),
-            );
-        }
+        _ => return Err(format!("unknown command or missing arguments
+
+{USAGE}").into()),
     }
     Ok(())
 }
@@ -620,6 +718,23 @@ async fn main() -> HostResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_files_stay_inside_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("in")).unwrap();
+        std::fs::write(dir.path().join("in/a"), b"").unwrap();
+        std::fs::write(dir.path().join("out"), b"").unwrap();
+        let root = dir.path().join("in");
+        assert!(inside(&root, "a", true).is_ok());
+        assert!(inside(&root, "new", false).is_ok());
+        assert!(inside(&root, "missing", true).unwrap_err().to_string().starts_with("missing: "));
+        for bad in ["../out", dir.path().join("in/a").to_str().unwrap()] {
+            assert_eq!(inside(&root, bad, true).unwrap_err().to_string(), "outside NX_FILES");
+        }
+        assert!(inside(&root, "../new", false).is_err());
+        assert!(inside(&dir.path().join("gone"), "a", true).unwrap_err().to_string().contains("NX_FILES folder"));
+    }
+
     #[test]
     fn checks_status_and_request_identity() {
         let req = b"NXSTAT01abcdefgh";

@@ -15,10 +15,10 @@ pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
 const PUT: u8 = 1;
 const GET: u8 = 2;
 const FINISH: u8 = 5;
-const ABORT: u8 = 6;
+pub(crate) const ABORT: u8 = 6;
 const REPLACE: u8 = 26;
 
-fn build_control(buf: &mut Vec<u8>, id: &[u8; 8], size: u64, op: u8, data: &[u8]) {
+pub(crate) fn build_control(buf: &mut Vec<u8>, id: &[u8; 8], size: u64, op: u8, data: &[u8]) {
     buf.clear();
     buf.extend_from_slice(b"NXFILE03");
     buf.extend_from_slice(id);
@@ -83,7 +83,7 @@ impl Transfer {
         let usb = connect()?.ok_or("Switch disconnected")?;
         let status = usb.status()?;
         if status["transfer_version"] != 2 {
-            return Err("update the Switch sysmodule to the latest Phase 2 build".into());
+            return Err("update NX Connect on the Switch first".into());
         }
         if management && status["file_management"] != true {
             return Err("install the file management sysmodule first".into());
