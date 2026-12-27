@@ -9,7 +9,7 @@ Control a modded Nintendo Switch from Linux, Windows, macOS, or an AI assistant 
 
 **[Download latest release](https://github.com/LevNt3/nx-connect/releases/latest)** · [Command guide](docs/usage.md) · [MCP setup](docs/usage.md#connect-an-ai-assistant) · [Contributing](CONTRIBUTING.md) · [License](LICENSE)
 
-**v0.3.1** includes the Switch module and Linux, Windows and macOS builds. Windows and macOS are experimental and untested on hardware.
+**v0.3.2** includes the Switch module and Linux, Windows and macOS builds. Windows and macOS are experimental and untested on hardware.
 
 ## Requirements
 
