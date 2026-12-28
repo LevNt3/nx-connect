@@ -8,7 +8,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-enum { PUT = 1, FINISH = 5, MKDIR = 9, REMOVE = 11, REPLACE = 26 };
+enum { PUT = 1, GET = 2, FINISH = 5, MKDIR = 9, MOVE = 10, REMOVE = 11, REPLACE = 26 };
 enum { INVALID = 0xff000001, EXISTS, MISMATCH, NO_SPACE, PROTECTED, MISSING = 0x202, IO_FAILED = 0x1234 };
 
 static char root[128];
@@ -74,6 +74,9 @@ Result fsFileGetSize(FsFile *file, s64 *size) { *size = lseek(file->fd, 0, SEEK_
 void fsFileClose(FsFile *file) { close(file->fd); }
 
 static Event event;
+static u8 old_data[700001], new_data[3000003];
+static u8 outgoing[sizeof old_data];
+static size_t sent;
 static const u8 *incoming;
 static size_t unplug_after;
 static u32 last;
@@ -90,7 +93,15 @@ Result usbCommsReadAsync(void *buf, size_t n, u32 *urb, u32 iface) {
     return 0;
 }
 Result usbCommsGetReadResult(u32 urb, u32 *got, u32 iface) { (void)urb; (void)iface; *got = last; return 0; }
-Result usbCommsWriteAsync(const void *buf, size_t n, u32 *urb, u32 iface) { (void)buf; (void)urb; (void)iface; last = n; return 0; }
+Result usbCommsWriteAsync(const void *buf, size_t n, u32 *urb, u32 iface) {
+    (void)urb; (void)iface;
+    if (n > sizeof outgoing - sent) return IO_FAILED;
+    last = n <= unplug_after ? n : 0;
+    memcpy(outgoing + sent, buf, last);
+    sent += last;
+    unplug_after -= last;
+    return 0;
+}
 Result usbCommsGetWriteResult(u32 urb, u32 *sent, u32 iface) { (void)urb; (void)iface; *sent = last; return 0; }
 size_t usbCommsWrite(const void *buf, size_t n) { memcpy(reply, buf, n); return n; }
 
@@ -105,7 +116,6 @@ void install_stream_nca(void) {}
 void install_reset(void) {}
 bool install_active(void) { return false; }
 
-static u8 old_data[700001], new_data[3000003];
 static u64 id;
 
 static u32 control(u8 op, u64 size, const void *data, u32 len) {
@@ -160,6 +170,77 @@ static bool leftover(const char *ext) {
 }
 #define CLEAN() (!leftover("part") && !leftover("old"))
 
+static void interrupted_log(void) {
+    const char *path = "/perf.log";
+    put_old(path);
+    for (int attempt = 0; attempt < 2; attempt++) {
+        id++;
+        sent = 0;
+        unplug_after = attempt ? sizeof outgoing : STREAM_CHUNK;
+        CHECK(control(GET, 0, path, strlen(path)) == 0);
+        Sha256Context sha;
+        u8 hash[32];
+        sha256ContextCreate(&sha);
+        sha256ContextUpdate(&sha, outgoing, sent);
+        sha256ContextGetHash(&sha, hash);
+        u32 rc = control(FINISH, 0, hash, sizeof hash);
+        if (!attempt) CHECK(rc != 0 && sent == STREAM_CHUNK);
+        else CHECK(rc == 0 && sent == sizeof old_data && !memcmp(outgoing, old_data, sent));
+        CHECK(IS_OLD(path) && CLEAN());
+    }
+}
+
+static u32 move_file(const char *from, const char *to) {
+    char paths[2 * FS_MAX_PATH];
+    snprintf(paths, sizeof paths, "%s%s", from, to);
+    return control(MOVE, strlen(from), paths, strlen(paths));
+}
+
+static void paired_swap(void) {
+    // Take the executable offline first. A lost reply can leave any prefix committed.
+    const char *moves[][2] = {
+        {"/app.nro", "/app.old"}, {"/data.bin", "/data.old"},
+        {"/data.next", "/data.bin"}, {"/app.next", "/app.nro"},
+    };
+    put_old("/app.nro");
+    put_old("/data.bin");
+    CHECK(send_new(PUT, "/app.next", false, sizeof new_data) == 0);
+    CHECK(send_new(PUT, "/data.next", false, STREAM_CHUNK) != 0 && CLEAN());
+    CHECK(send_new(PUT, "/data.next", true, sizeof new_data) == MISMATCH && CLEAN());
+    CHECK(access(host("/data.next"), F_OK) != 0);
+    CHECK(IS_OLD("/app.nro") && IS_OLD("/data.bin") && IS_NEW("/app.next"));
+    CHECK(send_new(PUT, "/data.next", false, sizeof new_data) == 0);
+    CHECK(move_file("/data.next", "/data.bin") == EXISTS);
+
+    // An earlier backup blocks the second rename. Never overwrite it or an occupied restore path.
+    CHECK(send_new(PUT, "/data.old", false, sizeof new_data) == 0);
+    CHECK(move_file("/app.nro", "/app.old") == 0);
+    CHECK(move_file("/data.bin", "/data.old") == EXISTS);
+    CHECK(IS_OLD("/data.bin") && IS_NEW("/data.old"));
+    CHECK(move_file("/data.old", "/data.archive") == 0);
+    // Simulate an unexpected file appearing while disconnected.
+    CHECK(send_new(PUT, "/app.nro", false, sizeof new_data) == 0);
+    CHECK(move_file("/app.old", "/app.nro") == EXISTS);
+    CHECK(IS_OLD("/app.old") && IS_NEW("/app.nro"));
+    CHECK(move_file("/app.nro", "/app.archive") == 0);
+    CHECK(move_file("/app.old", "/app.nro") == 0 && IS_OLD("/app.nro"));
+    CHECK(IS_NEW("/data.archive") && IS_NEW("/app.archive") && IS_NEW("/app.next"));
+
+    for (int stop = 1; stop <= 4; stop++) {
+        for (int i = 0; i < stop; i++) CHECK(move_file(moves[i][0], moves[i][1]) == 0);
+        file_reset();
+        if (stop == 4) CHECK(IS_NEW("/app.nro") && IS_NEW("/data.bin"));
+        else CHECK(access(host("/app.nro"), F_OK) != 0);
+        // Recover from observed files, independent of which reply the host received.
+        if (IS_NEW("/app.nro")) CHECK(move_file("/app.nro", "/app.next") == 0);
+        if (IS_NEW("/data.bin")) CHECK(move_file("/data.bin", "/data.next") == 0);
+        if (IS_OLD("/data.old")) CHECK(move_file("/data.old", "/data.bin") == 0);
+        CHECK(IS_OLD("/data.bin") && IS_OLD("/app.old"));
+        CHECK(move_file("/app.old", "/app.nro") == 0);
+        CHECK(IS_OLD("/app.nro") && IS_NEW("/app.next") && IS_NEW("/data.next"));
+    }
+}
+
 int main(void) {
     static const char file[] = "/switchroot/w/bl33.bin";
     strcpy(root, "/tmp/nx-files-test-XXXXXX");
@@ -213,6 +294,9 @@ int main(void) {
     put_old(file);
     CHECK(send_new(PUT, file, false, sizeof new_data) == EXISTS && IS_OLD(file)); // upload never overwrites
     CHECK(send_new(PUT, "/new.bin", false, sizeof new_data) == 0 && IS_NEW("/new.bin") && CLEAN());
+
+    paired_swap();
+    interrupted_log();
 
     char cmd[160];
     snprintf(cmd, sizeof cmd, "rm -r '%s'", root);

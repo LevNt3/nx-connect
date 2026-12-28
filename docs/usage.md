@@ -56,6 +56,15 @@ Listings include names, types and file sizes. Use an absolute SD path without a 
 
 The management commands reject changes to the root and to these paths and their descendants: `/atmosphere`, `/bootloader`, `/emuMMC`, `/Nintendo`, `/switchroot`, `/EFI`, `/payload.bin`, and `/hbmenu.nro`. FAT short names such as `/ATMOSP~1` are rejected too. These name checks help avoid accidents. They do not authenticate the computer. Existing single-file uploads still allow new files in these folders.
 
+### Swapping an executable and its data
+
+Two file changes are not atomic. Close the app and stop other writers. For ordinary files under `/switch`, use a unique run ID in every staging and backup name.
+
+1. Pull both originals into a fresh local directory and record their SHA-256 hashes. Push both new files under staging names, then pull them back and compare with the intended build. If either check fails, leave both originals in place.
+2. Use `mv` to move the old executable to its backup name, then the old data to its backup name. Move the staged data into place first and the executable last. Pull and verify both live files before launching.
+3. If interrupted, stop and list the directory. A missing reply can mean a rename succeeded. Identify files by comparing their hashes with the saved originals and build. Never overwrite an existing backup or assume it belongs to this run.
+4. To roll back, move any confirmed new executable aside first, then any new data, using fresh names. Restore and verify the original data before restoring and verifying the original executable. Skip moves already completed. If a file is unknown or a destination is occupied, stop and reconcile the copies before continuing. Keep the app closed until both originals match.
+
 ## Updates and rebooting
 
 For older versions, follow the [offline upgrade steps](../README.md#troubleshooting). Confirm `"development":true` on the Iowa V2. Any attached USB host can now capture the screen, send input, replace executable code and request a reboot. Only connect trusted computers.
