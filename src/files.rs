@@ -206,14 +206,13 @@ pub(crate) struct Transfer {
 }
 
 impl Transfer {
-    pub(crate) fn open(management: bool) -> HostResult<Self> {
-        let usb = connect()?.ok_or_else(|| NxError::disconnected("Switch disconnected"))?;
+    pub(crate) fn from_usb(usb: Usb, management: bool) -> HostResult<Self> {
         let status = usb.status()?;
         if status["transfer_version"] != 2 {
-            return Err("update NX Connect on the Switch first".into());
+            return Err(NxError::refused("update NX Connect on the Switch first"));
         }
         if management && status["file_management"] != true {
-            return Err("install the file management sysmodule first".into());
+            return Err(NxError::refused("install the file management sysmodule first"));
         }
         let id = (SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64).to_le_bytes();
         Ok(Self {
@@ -223,6 +222,11 @@ impl Transfer {
             reply: [0; CONTROL_SIZE],
             rate_limit: None,
         })
+    }
+
+    pub(crate) fn open(management: bool) -> HostResult<Self> {
+        let usb = connect()?.ok_or_else(|| NxError::disconnected("Switch disconnected"))?;
+        Self::from_usb(usb, management)
     }
 
     pub(crate) fn set_rate_limit(&mut self, rate: Option<u64>) {
@@ -634,9 +638,12 @@ pub(crate) fn hash_on(tx: &mut Transfer, remote: &str, timeout: Duration) -> Hos
 /// Compute SHA-256 of an existing SD card file on the Switch.
 pub fn hash(remote: &str, timeout: Duration) -> HostResult<Value> {
     validate_path(remote)?;
-    let mut tx = Transfer::open(true)?;
+    hash_with_tx(Transfer::open(true)?, remote, timeout)
+}
+
+fn hash_with_tx(mut tx: Transfer, remote: &str, timeout: Duration) -> HostResult<Value> {
     if tx.usb.status()?["file_hash"] != true {
-        return Err("update NX Connect to a build with file hashing first".into());
+        return Err(NxError::refused("update NX Connect to a build with file hashing first"));
     }
     hash_on(&mut tx, remote, timeout)
 }
@@ -939,15 +946,26 @@ pub fn replace_set_with_policy(specs: &[ReplaceSpec], policy: &WritePolicy) -> H
         }
     }
     let rate = effective_rate(policy.limit_rate)?;
-    let mut tx = Transfer::open(true)?;
+    let tx = Transfer::open(true)?;
+    replace_set_on(tx, specs, &expected, rate)
+}
+
+fn replace_set_on(
+    mut tx: Transfer,
+    specs: &[ReplaceSpec],
+    expected: &[Option<String>],
+    rate: Option<u64>,
+) -> HostResult<Value> {
     tx.set_rate_limit(rate);
     let status = tx.usb.status()?;
     if status["replace_set"] != true || status["file_hash"] != true {
-        return Err("update NX Connect to a build with set replacement and file hashing first".into());
+        return Err(NxError::refused(
+            "update NX Connect to a build with set replacement and file hashing first",
+        ));
     }
     let tag = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
     let mut backend = TransferSetBackend(&mut tx);
-    replace_set_with(&mut backend, specs, &expected, tag)
+    replace_set_with(&mut backend, specs, expected, tag)
 }
 
 /// Overwrite one existing SD file after backing it up, then read it back.
@@ -983,16 +1001,29 @@ pub fn replace_with_policy(spec: &ReplaceSpec, policy: &WritePolicy) -> HostResu
         None => None,
     };
     let (snapshot, new_len, _new_sha) = snapshot_local(&spec.local)?;
-    let mut tx = Transfer::open(true)?;
+    let tx = Transfer::open(true)?;
+    replace_single_on(tx, spec, expected.as_deref(), snapshot, new_len, rate)
+}
+
+fn replace_single_on(
+    mut tx: Transfer,
+    spec: &ReplaceSpec,
+    expected: Option<&str>,
+    snapshot: File,
+    new_len: u64,
+    rate: Option<u64>,
+) -> HostResult<Value> {
     tx.set_rate_limit(rate);
     let status = tx.usb.status()?;
     if status["file_replace"] != true {
-        return Err("update NX Connect to a build with file replacement first".into());
+        return Err(NxError::refused(
+            "update NX Connect to a build with file replacement first",
+        ));
     }
     let has_hash = status["file_hash"] == true;
-    if let (Some(want), true) = (&expected, has_hash) {
+    if let (Some(want), true) = (expected, has_hash) {
         let cur = hash_on(&mut tx, &spec.remote, DEFAULT_HASH_TIMEOUT)?;
-        if cur["sha256"].as_str() != Some(want.as_str()) {
+        if cur["sha256"].as_str() != Some(want) {
             return Err(NxError::refused(format!(
                 "expected SHA-256 mismatch for {}: found {}, expected {want}. No files were changed",
                 spec.remote,
@@ -1002,8 +1033,8 @@ pub fn replace_with_policy(spec: &ReplaceSpec, policy: &WritePolicy) -> HostResu
     }
     let current = NamedTempFile::new()?;
     let old = tx.copy(&spec.remote, current.reopen()?, false, 0)?;
-    if let Some(want) = &expected {
-        if old["sha256"].as_str() != Some(want.as_str()) {
+    if let Some(want) = expected {
+        if old["sha256"].as_str() != Some(want) {
             return Err(NxError::refused(format!(
                 "expected SHA-256 mismatch for {}: found {}, expected {want}. No files were changed",
                 spec.remote,
@@ -1449,5 +1480,234 @@ mod tests {
         assert_eq!(crate::classify_error(&*err_mv), crate::ExitKind::Refused);
         let err_rm = manage_with(Action::Remove, "/switch/peak", None, Some("/switch/peak")).unwrap_err();
         assert_eq!(crate::classify_error(&*err_rm), crate::ExitKind::Refused);
+    }
+
+    #[test]
+    fn new_host_handles_v033_and_older_switch_capabilities_safely() {
+        use crate::lan::LanLink;
+        use std::collections::BTreeMap;
+        use std::net::{Ipv4Addr, TcpListener};
+        use std::sync::{Arc, Mutex};
+
+        // In-process framed mock Switch mimicking v0.3.3 (cap=10) or pre-replace (cap=8).
+        fn spawn_mock_switch(
+            cap: u8,
+            sessions: usize,
+            initial: Vec<(&str, Vec<u8>)>,
+        ) -> (u16, Arc<Mutex<Vec<u8>>>, Arc<Mutex<BTreeMap<String, Vec<u8>>>>, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let ops = Arc::new(Mutex::new(Vec::new()));
+            let store = Arc::new(Mutex::new(
+                initial
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v))
+                    .collect::<BTreeMap<_, _>>(),
+            ));
+            let ops_c = Arc::clone(&ops);
+            let store_c = Arc::clone(&store);
+            let handle = std::thread::spawn(move || {
+                for _ in 0..sessions {
+                    let (mut s, _) = listener.accept().unwrap();
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+                    let mut hdr = Vec::new();
+                    let mut b = [0u8; 1];
+                    while !hdr.ends_with(b"\r\n\r\n") {
+                        s.read_exact(&mut b).unwrap();
+                        hdr.push(b[0]);
+                    }
+                    s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").unwrap();
+                    let mut pending: Option<(u8, String, Vec<u8>)> = None;
+                    loop {
+                        let mut lbuf = [0u8; 4];
+                        if s.read_exact(&mut lbuf).is_err() {
+                            break;
+                        }
+                        let flen = u32::from_le_bytes(lbuf) as usize;
+                        let mut req = vec![0u8; flen];
+                        if s.read_exact(&mut req).is_err() {
+                            break;
+                        }
+                        if flen == 16 && &req[..8] == b"NXSTAT01" {
+                            let mut rep = [0u8; 24];
+                            rep[..16].copy_from_slice(&req[..16]);
+                            rep[16..24].copy_from_slice(&[3, 23, 6, 0, 88, 2, 1, cap]);
+                            s.write_all(&24u32.to_le_bytes()).unwrap();
+                            s.write_all(&rep).unwrap();
+                            continue;
+                        }
+                        assert!(flen >= 32 && &req[..8] == b"NXFILE03");
+                        let op = req[28];
+                        ops_c.lock().unwrap().push(op);
+                        let size = u64::from_le_bytes(req[16..24].try_into().unwrap());
+                        let len = u32::from_le_bytes(req[24..28].try_into().unwrap()) as usize;
+                        let data = &req[32..32 + len];
+                        let send_reply = |s: &mut std::net::TcpStream, rc: u32, body: &[u8]| {
+                            let mut rep = Vec::with_capacity(24 + body.len() + 1);
+                            rep.extend_from_slice(&req[..16]);
+                            rep.extend_from_slice(&rc.to_le_bytes());
+                            rep.extend_from_slice(&(body.len() as u32).to_le_bytes());
+                            rep.extend_from_slice(body);
+                            if rep.len().is_multiple_of(64) {
+                                rep.push(0);
+                            }
+                            s.write_all(&(rep.len() as u32).to_le_bytes()).unwrap();
+                            s.write_all(&rep).unwrap();
+                        };
+                        match op {
+                            GET => {
+                                let path = std::str::from_utf8(data).unwrap().to_string();
+                                let bytes = store_c.lock().unwrap().get(&path).cloned();
+                                match bytes {
+                                    Some(content) => {
+                                        send_reply(&mut s, 0, &(content.len() as u64).to_le_bytes());
+                                        s.write_all(&content).unwrap();
+                                        pending = Some((GET, path, content));
+                                    }
+                                    None => send_reply(&mut s, 0x202, &[]),
+                                }
+                            }
+                            REPLACE if cap >= 9 => {
+                                let path = std::str::from_utf8(data).unwrap().to_string();
+                                let exists = store_c.lock().unwrap().contains_key(&path);
+                                if !exists {
+                                    send_reply(&mut s, 0x202, &[]);
+                                } else {
+                                    send_reply(&mut s, 0, &size.to_le_bytes());
+                                    let mut buf = vec![0u8; size as usize];
+                                    s.read_exact(&mut buf).unwrap();
+                                    pending = Some((REPLACE, path, buf));
+                                }
+                            }
+                            FINISH => {
+                                if let Some((pop, path, buf)) = pending.take() {
+                                    let digest = Sha256::digest(&buf);
+                                    if data == digest.as_slice() {
+                                        if pop == REPLACE {
+                                            store_c.lock().unwrap().insert(path, buf);
+                                        }
+                                        send_reply(&mut s, 0, &[]);
+                                    } else {
+                                        send_reply(&mut s, 0xff000003, &[]);
+                                    }
+                                } else {
+                                    send_reply(&mut s, 0xff000001, &[]);
+                                }
+                            }
+                            ABORT => {
+                                pending = None;
+                                send_reply(&mut s, 0, &[]);
+                            }
+                            // v0.3.3 (cap=10) does not implement HASH(27), SYS_INFO(28), REPLACE_SET(29).
+                            _ => send_reply(&mut s, 0xff000001, &[]),
+                        }
+                    }
+                }
+            });
+            (port, ops, store, handle)
+        }
+
+        let token = "compat-test-token-1234";
+        let old_bytes = b"v033-original-image".to_vec();
+        let old_sha: String = Sha256::digest(&old_bytes).iter().map(|b| format!("{b:02x}")).collect();
+        let tmp = tempfile::tempdir().unwrap();
+        let new_file = tmp.path().join("new.bin");
+        std::fs::write(&new_file, b"v033-updated-image").unwrap();
+
+        // 6 sessions against mock v0.3.3 (cap=10):
+        // 1: status_on, 2: hash refused, 3: replace-set refused, 4: replace wrong expected_sha256,
+        // 5: replace right expected_sha256 (read-back path), 6: raw unsupported HASH -> INVALID.
+        let (port, ops, store, srv) = spawn_mock_switch(
+            10,
+            6,
+            vec![("/switchroot/w/bl33.bin", old_bytes.clone())],
+        );
+        let connect_mock = || Usb::Lan(LanLink::connect(Ipv4Addr::LOCALHOST, port, token).unwrap());
+
+        // 1. status against v0.3.3 skips SYS_INFO and works cleanly.
+        let st = crate::status_on(&connect_mock()).unwrap();
+        assert_eq!(st["connected"], true);
+        assert_eq!(st["file_replace"], true);
+        assert_eq!(st["file_hash"], false);
+        assert_eq!(st["sys_info"], false);
+        assert!(st.get("sd_free_bytes").is_none());
+        assert!(ops.lock().unwrap().is_empty());
+
+        // 2. hash against v0.3.3 refuses cleanly without sending HASH(27).
+        let tx = Transfer::from_usb(connect_mock(), true).unwrap();
+        let err = hash_with_tx(tx, "/switchroot/w/bl33.bin", DEFAULT_HASH_TIMEOUT).unwrap_err();
+        assert_eq!(crate::classify_error(&*err), crate::ExitKind::Refused);
+        assert!(ops.lock().unwrap().is_empty());
+
+        // 3. replace-set (and replace --sd-backup) against v0.3.3 refuses with zero writes.
+        let set_spec = ReplaceSpec {
+            local: new_file.clone(),
+            remote: "/switchroot/w/bl33.bin".into(),
+            expected_sha256: Some(old_sha.clone()),
+            sd_backup: Some("/switchroot/w/bl33.bak".into()),
+        };
+        let tx = Transfer::from_usb(connect_mock(), true).unwrap();
+        let err = replace_set_on(tx, &[set_spec], &[Some(old_sha.clone())], None).unwrap_err();
+        assert_eq!(crate::classify_error(&*err), crate::ExitKind::Refused);
+        assert!(ops.lock().unwrap().is_empty());
+        assert_eq!(store.lock().unwrap()["/switchroot/w/bl33.bin"], old_bytes);
+
+        // 4. replace --expect-sha256 <wrong> against v0.3.3 downloads to check, sends zero REPLACE writes.
+        let bad_spec = ReplaceSpec {
+            local: new_file.clone(),
+            remote: "/switchroot/w/bl33.bin".into(),
+            expected_sha256: Some("0".repeat(64)),
+            sd_backup: None,
+        };
+        let (snap, len, _) = snapshot_local(&new_file).unwrap();
+        let tx = Transfer::from_usb(connect_mock(), true).unwrap();
+        let err = replace_single_on(tx, &bad_spec, Some(&"0".repeat(64)), snap, len, None).unwrap_err();
+        assert_eq!(crate::classify_error(&*err), crate::ExitKind::Refused);
+        assert!(!ops.lock().unwrap().contains(&REPLACE));
+        assert!(!ops.lock().unwrap().contains(&HASH));
+        assert_eq!(store.lock().unwrap()["/switchroot/w/bl33.bin"], old_bytes);
+
+        // 5. replace --expect-sha256 <right> against v0.3.3 succeeds via REPLACE + GET read-back.
+        let good_spec = ReplaceSpec {
+            local: new_file.clone(),
+            remote: "/switchroot/w/bl33.bin".into(),
+            expected_sha256: Some(old_sha.clone()),
+            sd_backup: None,
+        };
+        let (snap, len, _) = snapshot_local(&new_file).unwrap();
+        let tx = Transfer::from_usb(connect_mock(), true).unwrap();
+        let res = replace_single_on(tx, &good_spec, Some(&old_sha), snap, len, None).unwrap();
+        assert_eq!(res["verified_by"], "read_back");
+        assert!(!ops.lock().unwrap().contains(&HASH));
+        assert_eq!(store.lock().unwrap()["/switchroot/w/bl33.bin"], b"v033-updated-image");
+
+        // 6. Direct unsupported opcode against v0.3.3 returns INVALID cleanly.
+        {
+            let mut tx = Transfer::from_usb(connect_mock(), true).unwrap();
+            let err = tx.control(HASH, 0, b"/switchroot/w/bl33.bin").unwrap_err();
+            assert!(err.to_string().contains("invalid SD path or transfer state"));
+        }
+        srv.join().unwrap();
+
+        // 7. Pre-replace module (cap=8): replace refuses with zero writes.
+        let (port8, ops8, store8, srv8) = spawn_mock_switch(
+            8,
+            1,
+            vec![("/switchroot/w/bl33.bin", old_bytes.clone())],
+        );
+        {
+            let tx8 = Transfer::from_usb(
+                Usb::Lan(LanLink::connect(Ipv4Addr::LOCALHOST, port8, token).unwrap()),
+                true,
+            )
+            .unwrap();
+            let (snap, len, _) = snapshot_local(&new_file).unwrap();
+            let err8 = replace_single_on(tx8, &good_spec, None, snap, len, None).unwrap_err();
+            assert_eq!(crate::classify_error(&*err8), crate::ExitKind::Refused);
+        }
+        assert!(ops8.lock().unwrap().is_empty());
+        assert_eq!(store8.lock().unwrap()["/switchroot/w/bl33.bin"], old_bytes);
+        srv8.join().unwrap();
     }
 }

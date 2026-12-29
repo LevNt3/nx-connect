@@ -582,7 +582,7 @@ void file_handle(size_t n) {
     // One trailing byte forces a short USB packet on exact 64-byte boundaries.
     Result rc = len <= max_len && n == 32 + len + ((32 + len) % 64 == 0)
                 ? process(p, &out) : INVALID;
-    if (R_FAILED(rc) || op == FINISH || op == ABORT || (op >= MKDIR && op < INST_NCA)) reset();
+    if ((R_FAILED(rc) && rc != BUSY) || op == FINISH || op == ABORT || (op >= MKDIR && op < INST_NCA)) reset();
     memcpy(p + 16, &rc, 4);
     memcpy(p + 20, &out, 4);
     size_t reply_len = 24 + out;

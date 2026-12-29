@@ -285,10 +285,11 @@ static void hash_and_sys_info(void) {
     }
     CHECK(rc == 0 && steps > 1);
 
-    // Aborting mid-hash and rejecting FINISH while hashing.
+    // BUSY from SYS_INFO mid-hash must NOT reset the active hash; FINISH still rejects and resets.
     id++;
     CHECK(control(HASH, 0, "/big.bin", 8) == 0 && reply[24] == 0);
     CHECK(control(SYS_INFO, 0, "", 0) == BUSY);
+    CHECK(control(HASH, 0, "", 0) == 0); // active hash survived BUSY!
     CHECK(control(FINISH, 0, want, 32) == INVALID); // resets tx
     CHECK(control(HASH, 0, "", 0) == INVALID);
     id++;
@@ -296,6 +297,16 @@ static void hash_and_sys_info(void) {
     CHECK(control(ABORT, 0, "", 0) == 0);
     CHECK(control(HASH, 0, "/missing.bin", 12) == MISSING);
     CHECK(control(HASH, 0, "/switchroot/w", 13) == INVALID);
+
+    // Unknown/future opcodes return INVALID cleanly without wedging subsequent commands.
+    id++;
+    CHECK(control(30, 0, "", 0) == INVALID);
+    CHECK(control(255, 0, "/big.bin", 8) == INVALID);
+    // Old-host 32-byte path triggers exact 64-byte packet padding (32 header + 32 path -> 65 bytes).
+    const char *pad32 = "/compat_exact_32byte_path_012345";
+    CHECK(strlen(pad32) == 32);
+    CHECK(send_new(PUT, pad32, false, sizeof new_data) == 0 && IS_NEW(pad32));
+    CHECK(control(REMOVE, 0, pad32, 32) == 0 && access(host(pad32), F_OK) != 0);
 
     // SYS_INFO reports SD free/total space, running title ID, and HOME flag.
     mock_title_id = 0x0100cd801ce5e000ULL;

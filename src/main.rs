@@ -153,21 +153,23 @@ enum Usb {
     Lan(lan::LanLink),
 }
 
-fn status() -> HostResult<Value> {
-    match connect()? {
-        Some(usb) => {
-            let mut st = usb.status()?;
-            if st["sys_info"] == true {
-                if let Some(extra) = files::query_sys_info(&usb)? {
-                    if let (Some(dst), Some(src)) = (st.as_object_mut(), extra.as_object()) {
-                        for (k, v) in src {
-                            dst.insert(k.clone(), v.clone());
-                        }
-                    }
+pub(crate) fn status_on(usb: &Usb) -> HostResult<Value> {
+    let mut st = usb.status()?;
+    if st["sys_info"] == true {
+        if let Some(extra) = files::query_sys_info(usb)? {
+            if let (Some(dst), Some(src)) = (st.as_object_mut(), extra.as_object()) {
+                for (k, v) in src {
+                    dst.insert(k.clone(), v.clone());
                 }
             }
-            Ok(st)
         }
+    }
+    Ok(st)
+}
+
+fn status() -> HostResult<Value> {
+    match connect()? {
+        Some(usb) => status_on(&usb),
         None => Ok(json!({"connected":false,"transport":"none"})),
     }
 }
@@ -515,6 +517,14 @@ async fn dev_job(job: fn() -> HostResult<Value>) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
+fn validate_timeout_secs(secs: Option<u64>) -> HostResult<Option<Duration>> {
+    match secs {
+        Some(0) => Err(NxError::usage("timeout must be >= 1 second")),
+        Some(s) => Ok(Some(Duration::from_secs(s))),
+        None => Ok(None),
+    }
+}
+
 struct Server;
 #[tool_router]
 impl Server {
@@ -590,7 +600,7 @@ impl Server {
             return Err("unlock requires confirm=true".into());
         }
         let wait = args.wait.unwrap_or(false);
-        let timeout = args.timeout_secs.map(|s| Duration::from_secs(s.max(1)));
+        let timeout = validate_timeout_secs(args.timeout_secs).map_err(|e| e.to_string())?;
         tokio::task::spawn_blocking(move || dev::unlock(wait, timeout))
             .await
             .map_err(|e| e.to_string())?
@@ -654,7 +664,9 @@ impl Server {
     }
     #[tool(description = "Compute the SHA-256 and size of an existing file directly on the Switch SD card.")]
     async fn file_hash(&self, Parameters(args): Parameters<HashArgs>) -> Result<String, String> {
-        let timeout = Duration::from_secs(args.timeout_secs.unwrap_or(120).max(1));
+        let timeout = validate_timeout_secs(args.timeout_secs)
+            .map_err(|e| e.to_string())?
+            .unwrap_or(files::DEFAULT_HASH_TIMEOUT);
         tokio::task::spawn_blocking(move || files::hash(&args.path, timeout))
             .await
             .map_err(|e| e.to_string())?
@@ -1035,15 +1047,9 @@ async fn run() -> HostResult<()> {
 
         [cmd] if cmd == "ls" => println!("{}", with_cmd_context("ls", Some("/"), files::manage(Action::List, "/", None))?),
         [cmd, path] if cmd == "ls" => println!("{}", with_cmd_context("ls", Some(path), files::manage(Action::List, path, None))?),
-        [cmd, path] if cmd == "hash" => {
-            println!("{}", with_cmd_context("hash", Some(path), files::hash(path, files::DEFAULT_HASH_TIMEOUT))?)
-        }
-        [cmd, flag, secs, path] if cmd == "hash" && flag == "--timeout" => {
-            let secs: u64 = secs.parse().map_err(|_| NxError::usage("invalid seconds for --timeout"))?;
-            if secs == 0 {
-                return Err(NxError::usage("--timeout must be >= 1"));
-            }
-            println!("{}", with_cmd_context("hash", Some(path), files::hash(path, Duration::from_secs(secs)))?)
+        [cmd, rest @ ..] if cmd == "hash" => {
+            let (path, timeout) = parse_hash_args(rest)?;
+            println!("{}", with_cmd_context("hash", Some(&path), files::hash(&path, timeout))?)
         }
         [cmd, rest @ ..] if cmd == "mkdir" => {
             let (policy, pos) = extract_policy_flags(rest, false, true)?;
@@ -1142,6 +1148,32 @@ async fn run() -> HostResult<()> {
         _ => return Err(NxError::usage(format!("unknown command or missing arguments\n\n{USAGE}"))),
     }
     Ok(())
+}
+
+fn parse_hash_args(args: &[String]) -> HostResult<(String, Duration)> {
+    let mut timeout = files::DEFAULT_HASH_TIMEOUT;
+    let mut pos = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--timeout" => {
+                i += 1;
+                let secs: u64 = args
+                    .get(i)
+                    .ok_or_else(|| NxError::usage("missing seconds for --timeout"))?
+                    .parse()
+                    .map_err(|_| NxError::usage("invalid seconds for --timeout"))?;
+                timeout = validate_timeout_secs(Some(secs))?.unwrap();
+            }
+            s if s.starts_with("--") => return Err(NxError::usage(format!("unknown option for hash: {s}"))),
+            _ => pos.push(args[i].clone()),
+        }
+        i += 1;
+    }
+    let [path] = pos.as_slice() else {
+        return Err(NxError::usage("usage: nx-connect hash [--timeout SEC] /SD"));
+    };
+    Ok((path.clone(), timeout))
 }
 
 fn reject_unknown_flags(pos: &[String], cmd: &str) -> HostResult<()> {
@@ -1451,5 +1483,44 @@ mod tests {
         assert_eq!(res["connected"], true);
         assert_eq!(res["home_ready"], true);
         assert!(step >= 6);
+
+        // v0.3.3 status omits home_ready entirely: wait still settles cleanly.
+        let v033 = wait_for_ready(
+            Duration::from_secs(1),
+            Duration::from_millis(10),
+            Duration::from_millis(5),
+            || Ok(json!({"connected": true, "file_replace": true, "sys_info": false})),
+            std::thread::sleep,
+        )
+        .unwrap();
+        assert_eq!(v033["connected"], true);
+        assert!(v033.get("home_ready").is_none());
+    }
+
+    #[test]
+    fn cli_and_mcp_share_option_validation() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        // hash accepts --timeout before or after /SD and rejects 0 in both CLI and MCP.
+        assert_eq!(
+            parse_hash_args(&s(&["--timeout", "30", "/switch/a.bin"])).unwrap(),
+            ("/switch/a.bin".into(), Duration::from_secs(30))
+        );
+        assert_eq!(
+            parse_hash_args(&s(&["/switch/a.bin", "--timeout", "45"])).unwrap(),
+            ("/switch/a.bin".into(), Duration::from_secs(45))
+        );
+        assert_eq!(
+            classify_error(&*parse_hash_args(&s(&["--timeout", "0", "/switch/a.bin"])).unwrap_err()),
+            ExitKind::Usage
+        );
+        assert_eq!(
+            classify_error(&*validate_timeout_secs(Some(0)).unwrap_err()),
+            ExitKind::Usage
+        );
+        assert_eq!(
+            validate_timeout_secs(Some(15)).unwrap(),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(validate_timeout_secs(None).unwrap(), None);
     }
 }
