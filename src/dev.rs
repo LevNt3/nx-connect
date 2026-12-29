@@ -1,4 +1,4 @@
-use crate::{HostResult, files::Transfer};
+use crate::{ExitKind, HostResult, classify_error, files::Transfer};
 use rmcp::schemars;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -184,30 +184,92 @@ fn classify_pixels(rgb: &[u8], w: usize) -> HostResult<ScreenKind> {
     }
 }
 
-fn wait_and_unlock(tx: &mut Transfer, timeout: Duration) -> HostResult<Value> {
+fn is_transient_unlock_err(err: &(dyn std::error::Error + 'static)) -> bool {
+    classify_error(err) == ExitKind::Disconnected || err.to_string().contains("startup unlock")
+}
+
+trait UnlockIo {
+    fn reconnect(&mut self) -> HostResult<()>;
+    fn classify_screen(&mut self) -> HostResult<ScreenKind>;
+    fn send_unlock(&mut self) -> HostResult<()>;
+}
+
+struct LiveUnlockIo(Option<Transfer>);
+
+impl LiveUnlockIo {
+    fn conn(&mut self) -> HostResult<&mut Transfer> {
+        if self.0.is_none() {
+            self.0 = Some(open()?);
+        }
+        Ok(self.0.as_mut().unwrap())
+    }
+}
+
+impl UnlockIo for LiveUnlockIo {
+    fn reconnect(&mut self) -> HostResult<()> {
+        self.0 = None;
+        self.0 = Some(open()?);
+        Ok(())
+    }
+    fn classify_screen(&mut self) -> HostResult<ScreenKind> {
+        let tx = self.conn()?;
+        let jpeg = screenshot_on(tx)?;
+        classify_jpeg(&jpeg)
+    }
+    fn send_unlock(&mut self) -> HostResult<()> {
+        let tx = self.conn()?;
+        tx.control(UNLOCK, 0, &[])?;
+        Ok(())
+    }
+}
+
+fn unlock_loop<I: UnlockIo, S: FnMut(Duration)>(
+    io: &mut I,
+    wait: bool,
+    timeout: Duration,
+    poll: Duration,
+    mut sleep: S,
+) -> HostResult<Value> {
     let start = Instant::now();
     let mut lock_streak = 0u8;
     let mut home_streak = 0u8;
-    while start.elapsed() < timeout {
-        let jpeg = screenshot_on(tx)?;
-        match classify_jpeg(&jpeg)? {
+    loop {
+        let screen = match io.classify_screen() {
+            Ok(kind) => kind,
+            Err(e) if wait && is_transient_unlock_err(&*e) && start.elapsed() < timeout => {
+                // Reset streaks on any drop so a reconnect never acts on stale frames.
+                lock_streak = 0;
+                home_streak = 0;
+                let _ = io.reconnect();
+                sleep(poll);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        match screen {
             ScreenKind::Lock => {
                 lock_streak += 1;
                 home_streak = 0;
                 if lock_streak >= 2 {
-                    tx.control(UNLOCK, 0, &[])?;
-                    // Poll briefly for HOME transition to finish so we confirm unlock promptly.
+                    // Never retry UNLOCK itself: if it errors, report immediately.
+                    io.send_unlock()?;
                     let post_start = Instant::now();
                     while post_start.elapsed() < Duration::from_secs(4) {
-                        std::thread::sleep(Duration::from_millis(250));
-                        let after = screenshot_on(tx)?;
-                        if classify_jpeg(&after)? == ScreenKind::Home {
-                            return Ok(json!({
-                                "unlocked": true,
-                                "presses": 4,
-                                "home_verified": true,
-                                "elapsed_ms": start.elapsed().as_millis() as u64
-                            }));
+                        sleep(poll);
+                        match io.classify_screen() {
+                            Ok(ScreenKind::Home) => {
+                                return Ok(json!({
+                                    "unlocked": true,
+                                    "presses": 4,
+                                    "home_verified": true,
+                                    "elapsed_ms": start.elapsed().as_millis() as u64
+                                }));
+                            }
+                            Ok(_) => {}
+                            Err(e) if wait && is_transient_unlock_err(&*e) => {
+                                let _ = io.reconnect();
+                            }
+                            Err(_) => break,
                         }
                     }
                     return Ok(json!({
@@ -236,28 +298,29 @@ fn wait_and_unlock(tx: &mut Transfer, timeout: Duration) -> HostResult<Value> {
                 home_streak = 0;
             }
         }
-        std::thread::sleep(Duration::from_millis(250));
+        if start.elapsed() >= timeout {
+            break;
+        }
+        sleep(poll);
     }
     Err("lock screen not detected before timeout. Nothing was pressed. Check a screenshot. If the console is asleep, run `input HOME` and retry".into())
 }
 
-pub fn unlock(wait: bool) -> HostResult<Value> {
-    let start = Instant::now();
-    let deadline = if wait {
-        Duration::from_secs(25)
-    } else {
-        Duration::from_secs(5)
-    };
-    let mut tx = loop {
-        match open() {
-            Ok(tx) => break tx,
-            Err(_) if wait && start.elapsed() < deadline => {
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            Err(e) => return Err(e),
+fn wait_and_unlock(tx: Transfer, timeout: Duration) -> HostResult<Value> {
+    let mut io = LiveUnlockIo(Some(tx));
+    unlock_loop(&mut io, true, timeout, Duration::from_millis(250), std::thread::sleep)
+}
+
+pub fn unlock(wait: bool, timeout: Option<Duration>) -> HostResult<Value> {
+    let deadline = timeout.unwrap_or_else(|| {
+        if wait {
+            Duration::from_secs(60)
+        } else {
+            Duration::from_secs(5)
         }
-    };
-    wait_and_unlock(&mut tx, deadline.saturating_sub(start.elapsed()))
+    });
+    let mut io = LiveUnlockIo(None);
+    unlock_loop(&mut io, wait, deadline, Duration::from_millis(250), std::thread::sleep)
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -804,19 +867,40 @@ fn can_unlock(cfg: &BootConfig, plan: &RebootPlan) -> bool {
     })
 }
 
-fn check_boot_unlock(tx: &mut Transfer) -> HostResult<Value> {
-    // USB can be back well before the unlock ends. The module waits up to 25 seconds per request.
-    let mut report = tx.control(BOOT_INPUT, 0, &[]).map(<[u8]>::to_vec);
-    if report.as_ref().is_err_and(|e| e.to_string().contains("startup unlock")) {
-        report = tx.control(BOOT_INPUT, 0, &[]).map(<[u8]>::to_vec);
-    }
-    let [presses] = report?[..] else {
-        return Err("invalid boot input report".into());
+fn check_boot_unlock(mut tx: Transfer) -> HostResult<Value> {
+    // USB can be back well before the unlock ends and may drop briefly once during boot.
+    // BOOT_INPUT and screenshot are read-only; the module owns all input for this reboot.
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let presses = loop {
+        match tx.control(BOOT_INPUT, 0, &[]).map(<[u8]>::to_vec) {
+            Ok(rep) => {
+                let [p] = rep[..] else {
+                    return Err("invalid boot input report".into());
+                };
+                break p;
+            }
+            Err(e) if is_transient_unlock_err(&*e) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(250));
+                if let Ok(next) = open() {
+                    tx = next;
+                }
+            }
+            Err(e) => return Err(e),
+        }
     };
-    // Only observe. The module owns all input for this reboot.
     let start = Instant::now();
     loop {
-        let home = classify_jpeg(&screenshot_on(tx)?)? == ScreenKind::Home;
+        let home = match screenshot_on(&mut tx) {
+            Ok(jpg) => classify_jpeg(&jpg)? == ScreenKind::Home,
+            Err(e) if is_transient_unlock_err(&*e) && start.elapsed() < Duration::from_secs(10) => {
+                std::thread::sleep(Duration::from_millis(250));
+                if let Ok(next) = open() {
+                    tx = next;
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         if home || start.elapsed() >= Duration::from_secs(5) {
             return Ok(json!({"source":"sysmodule", "presses":presses,
                 "unlocked":home && presses == 4, "home_verified":home}));
@@ -895,9 +979,9 @@ pub fn reboot(target: Option<&str>, auto_unlock: bool) -> HostResult<Value> {
                         return Err(format!("expected {exp}, running {id}").into());
                     }
                     let unlock_res = if local {
-                        Some(check_boot_unlock(&mut t)?)
+                        Some(check_boot_unlock(t)?)
                     } else if auto_unlock {
-                        Some(wait_and_unlock(&mut t, Duration::from_secs(30))?)
+                        Some(wait_and_unlock(t, Duration::from_secs(60))?)
                     } else {
                         None
                     };
@@ -1074,5 +1158,83 @@ payload=bootloader/payloads/uefi.bin
         lock[(540 * w + 265) * 3] = 230;
         lock[(540 * w + 550) * 3 + 2] = 255;
         assert_eq!(classify_pixels(&lock, w).unwrap(), ScreenKind::Home);
+    }
+
+    #[test]
+    fn unlock_wait_survives_usb_drop_and_never_retries_input() {
+        struct FakeUnlock {
+            screens: Vec<HostResult<ScreenKind>>,
+            idx: usize,
+            unlock_calls: usize,
+            reconnects: usize,
+            fail_unlock: bool,
+        }
+        impl UnlockIo for FakeUnlock {
+            fn reconnect(&mut self) -> HostResult<()> {
+                self.reconnects += 1;
+                Ok(())
+            }
+            fn classify_screen(&mut self) -> HostResult<ScreenKind> {
+                let i = self.idx.min(self.screens.len() - 1);
+                self.idx += 1;
+                match &self.screens[i] {
+                    Ok(k) => Ok(*k),
+                    Err(_) => Err(Box::new(rusb::Error::NoDevice)),
+                }
+            }
+            fn send_unlock(&mut self) -> HostResult<()> {
+                self.unlock_calls += 1;
+                if self.fail_unlock {
+                    Err(Box::new(rusb::Error::NoDevice))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        // 1. USB drop after one lock frame resets streak, reconnects, unlocks once, and survives a drop during HOME check.
+        let mut io = FakeUnlock {
+            screens: vec![
+                Ok(ScreenKind::Lock),
+                Err(Box::new(rusb::Error::NoDevice)),
+                Ok(ScreenKind::Lock),
+                Ok(ScreenKind::Lock),
+                Err(Box::new(rusb::Error::NoDevice)),
+                Ok(ScreenKind::Home),
+            ],
+            idx: 0,
+            unlock_calls: 0,
+            reconnects: 0,
+            fail_unlock: false,
+        };
+        let res = unlock_loop(&mut io, true, Duration::from_secs(2), Duration::from_millis(1), |_| {}).unwrap();
+        assert_eq!(res["unlocked"], true);
+        assert_eq!(res["home_verified"], true);
+        assert_eq!(io.unlock_calls, 1);
+        assert_eq!(io.reconnects, 2);
+
+        // 2. USB drop during UNLOCK itself fails immediately and NEVER sends UNLOCK twice.
+        let mut io2 = FakeUnlock {
+            screens: vec![Ok(ScreenKind::Lock), Ok(ScreenKind::Lock)],
+            idx: 0,
+            unlock_calls: 0,
+            reconnects: 0,
+            fail_unlock: true,
+        };
+        let err = unlock_loop(&mut io2, true, Duration::from_secs(2), Duration::from_millis(1), |_| {}).unwrap_err();
+        assert_eq!(classify_error(&*err), ExitKind::Disconnected);
+        assert_eq!(io2.unlock_calls, 1);
+
+        // 3. Without --wait, a USB drop fails immediately without reconnecting.
+        let mut io3 = FakeUnlock {
+            screens: vec![Err(Box::new(rusb::Error::NoDevice))],
+            idx: 0,
+            unlock_calls: 0,
+            reconnects: 0,
+            fail_unlock: false,
+        };
+        let err3 = unlock_loop(&mut io3, false, Duration::from_secs(2), Duration::from_millis(1), |_| {}).unwrap_err();
+        assert_eq!(classify_error(&*err3), ExitKind::Disconnected);
+        assert_eq!(io3.reconnects, 0);
     }
 }

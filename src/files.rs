@@ -1,4 +1,4 @@
-use super::{HostResult, Usb, connect};
+use super::{HostResult, NxError, Usb, connect, wrap_error};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -43,15 +43,15 @@ fn parse_reply<'a>(req: &[u8], reply: &'a [u8]) -> HostResult<&'a [u8]> {
     match rc {
         0 => (),
         0xff000001 => return Err("invalid SD path or transfer state".into()),
-        0xff000002 => return Err("SD destination already exists".into()),
+        0xff000002 => return Err(NxError::refused("SD destination already exists")),
         0xff000003 => return Err("file size or SHA-256 mismatch".into()),
         0xff000004 => return Err("not enough free space on SD card".into()),
-        0xff000005 => return Err("protected SD path".into()),
+        0xff000005 => return Err(NxError::refused("protected SD path")),
         0xff000006 => {
-            return Err("an application, transfer or startup unlock is active. Close it or wait, then retry".into());
+            return Err(NxError::refused("an application, transfer or startup unlock is active. Close it or wait, then retry"));
         }
         0xff000007 => {
-            return Err("V2 model or reviewed emuMMC boot configuration did not match".into());
+            return Err(NxError::refused("V2 model or reviewed emuMMC boot configuration did not match"));
         }
         0xff000008 => return Err("package, digest or capture validation failed".into()),
         0xff000009 => {
@@ -65,8 +65,8 @@ fn parse_reply<'a>(req: &[u8], reply: &'a [u8]) -> HostResult<&'a [u8]> {
         0xff00000f => {
             return Err("the Switch did not finish a screenshot, so its graphics may have frozen. Other commands still work. If the screen stays frozen, hold POWER for 12 seconds".into());
         }
-        0x202 => return Err("SD path not found".into()),
-        0x402 => return Err("SD destination already exists".into()),
+        0x202 => return Err(NxError::not_found("SD path not found")),
+        0x402 => return Err(NxError::refused("SD destination already exists")),
         _ => return Err(format!("Switch filesystem error 0x{rc:08x}").into()),
     }
     let len = u32::from_le_bytes(reply[20..24].try_into()?) as usize;
@@ -87,7 +87,7 @@ pub(crate) struct Transfer {
 
 impl Transfer {
     pub(crate) fn open(management: bool) -> HostResult<Self> {
-        let usb = connect()?.ok_or("Switch disconnected")?;
+        let usb = connect()?.ok_or_else(|| NxError::disconnected("Switch disconnected"))?;
         let status = usb.status()?;
         if status["transfer_version"] != 2 {
             return Err("update NX Connect on the Switch first".into());
@@ -256,7 +256,7 @@ pub fn transfer(upload: bool, local: &Path, remote: &str) -> HostResult<Value> {
         f
     } else {
         if local.try_exists()? {
-            return Err("local destination already exists".into());
+            return Err(NxError::refused("local destination already exists"));
         }
         tmp.insert(NamedTempFile::new_in(
             local.parent().ok_or("missing parent")?,
@@ -525,7 +525,7 @@ fn validate_set_specs(specs: &[ReplaceSpec]) -> HostResult<Vec<Option<String>>> 
     for spec in specs {
         validate_path(&spec.remote)?;
         if !replaceable(&spec.remote) {
-            return Err("protected SD path".into());
+            return Err(NxError::refused("protected SD path"));
         }
         let low = spec.remote.to_ascii_lowercase();
         if seen.contains(&low) {
@@ -535,7 +535,7 @@ fn validate_set_specs(specs: &[ReplaceSpec]) -> HostResult<Vec<Option<String>>> 
         if let Some(ref bak) = spec.sd_backup {
             validate_path(bak)?;
             if !replaceable(bak) {
-                return Err("protected SD path".into());
+                return Err(NxError::refused("protected SD path"));
             }
             let bak_low = bak.to_ascii_lowercase();
             if seen.contains(&bak_low) {
@@ -625,19 +625,17 @@ fn replace_set_with<B: SetBackend>(
         let cur_hash = cur["sha256"].as_str().ok_or("missing SD hash")?.to_string();
         if let Some(want) = exp {
             if cur_hash != *want {
-                return Err(format!(
+                return Err(NxError::refused(format!(
                     "expected SHA-256 mismatch for {}: found {cur_hash}, expected {want}. No files were changed",
                     spec.remote
-                )
-                .into());
+                )));
             }
         }
         if let Some(ref bak) = spec.sd_backup {
             if backend.sd_exists(bak)? {
-                return Err(format!(
+                return Err(NxError::refused(format!(
                     "SD backup destination already exists: {bak}. No files were changed"
-                )
-                .into());
+                )));
             }
             host_backups.push(None);
         } else {
@@ -664,7 +662,8 @@ fn replace_set_with<B: SetBackend>(
             .unwrap_or_else(|| format!("/nx-connect-old-{tag:016x}-{i}.old"));
         if let Err(e) = backend.upload_staged(&staged, file, size) {
             cleanup_staged(backend, &staged_paths);
-            return Err(format!("{e}. Staging failed; original files remain in place").into());
+            let msg = format!("{e}. Staging failed; original files remain in place");
+            return Err(wrap_error(e, msg));
         }
         staged_paths.push(staged.clone());
         match backend.hash_sd(&staged) {
@@ -679,7 +678,8 @@ fn replace_set_with<B: SetBackend>(
             }
             Err(e) => {
                 cleanup_staged(backend, &staged_paths);
-                return Err(format!("{e}. Staged verify failed; original files remain in place").into());
+                let msg = format!("{e}. Staged verify failed; original files remain in place");
+                return Err(wrap_error(e, msg));
             }
         }
         backup_paths.push(backup);
@@ -704,7 +704,7 @@ fn replace_set_with<B: SetBackend>(
     if let Err(e) = backend.commit_set(&payload) {
         let msg = e.to_string();
         if msg.contains("restore failed") {
-            return Err(format!("{msg}. Check SD backups before booting").into());
+            return Err(wrap_error(e, format!("{msg}. Check SD backups before booting")));
         }
         let is_clean_rollback = msg.contains("already exists")
             || msg.contains("protected")
@@ -713,19 +713,20 @@ fn replace_set_with<B: SetBackend>(
             || msg.contains("invalid SD path");
         if is_clean_rollback {
             cleanup_staged(backend, &staged_paths);
-            return Err(format!("{msg}. Swap rolled back; original files remain in place").into());
+            return Err(wrap_error(e, format!("{msg}. Swap rolled back; original files remain in place")));
         }
-        return Err(format!(
-            "{msg}. Swap outcome is unverified; inspect live files and staged/backup paths before retrying"
-        )
-        .into());
+        return Err(wrap_error(
+            e,
+            format!("{msg}. Swap outcome is unverified; inspect live files and staged/backup paths before retrying"),
+        ));
     }
 
     // Confirm every live file reads back with its expected new SHA-256.
     let mut results = Vec::with_capacity(specs.len());
     for (i, spec) in specs.iter().enumerate() {
         let check = backend.hash_sd(&spec.remote).map_err(|e| {
-            format!("{e}. Swap committed but read-back verification failed for {}", spec.remote)
+            let msg = format!("{e}. Swap committed but read-back verification failed for {}", spec.remote);
+            wrap_error(e, msg)
         })?;
         if check["sha256"].as_str() != Some(new_hashes[i].as_str()) {
             return Err(format!("read-back mismatch after swap for {}", spec.remote).into());
@@ -786,7 +787,7 @@ pub fn replace_with(spec: &ReplaceSpec) -> HostResult<Value> {
     }
     validate_path(&spec.remote)?;
     if !replaceable(&spec.remote) {
-        return Err("protected SD path".into());
+        return Err(NxError::refused("protected SD path"));
     }
     let expected = match &spec.expected_sha256 {
         Some(h) => Some(validate_sha256_hex(h)?),
@@ -802,24 +803,22 @@ pub fn replace_with(spec: &ReplaceSpec) -> HostResult<Value> {
     if let (Some(want), true) = (&expected, has_hash) {
         let cur = hash_on(&mut tx, &spec.remote, DEFAULT_HASH_TIMEOUT)?;
         if cur["sha256"].as_str() != Some(want.as_str()) {
-            return Err(format!(
+            return Err(NxError::refused(format!(
                 "expected SHA-256 mismatch for {}: found {}, expected {want}. No files were changed",
                 spec.remote,
                 cur["sha256"].as_str().unwrap_or("unknown")
-            )
-            .into());
+            )));
         }
     }
     let current = NamedTempFile::new()?;
     let old = tx.copy(&spec.remote, current.reopen()?, false, 0)?;
     if let Some(want) = &expected {
         if old["sha256"].as_str() != Some(want.as_str()) {
-            return Err(format!(
+            return Err(NxError::refused(format!(
                 "expected SHA-256 mismatch for {}: found {}, expected {want}. No files were changed",
                 spec.remote,
                 old["sha256"].as_str().unwrap_or("unknown")
-            )
-            .into());
+            )));
         }
     }
     let backup = save_backup(&current, "bin")?;
@@ -845,11 +844,12 @@ pub fn replace_with(spec: &ReplaceSpec) -> HostResult<Value> {
     };
     // From here a failure can leave either version on the SD card.
     let sent = swap().map_err(|e| {
-        format!(
+        let msg = format!(
             "{e}. {} is unverified, check it before booting. Original saved at {}",
             spec.remote,
             backup.display()
-        )
+        );
+        wrap_error(e, msg)
     })?;
     Ok(json!({
         "sd_path": spec.remote,

@@ -18,6 +18,102 @@ use std::{
 type HostResult<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 const TIMEOUT: Duration = Duration::from_secs(2);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum ExitKind {
+    General = 1,
+    Usage = 2,
+    Disconnected = 3,
+    NotFound = 4,
+    Refused = 5,
+}
+
+#[derive(Debug)]
+pub(crate) struct NxError {
+    pub(crate) kind: ExitKind,
+    message: String,
+}
+
+impl NxError {
+    pub(crate) fn new(kind: ExitKind, message: impl Into<String>) -> Box<dyn Error + Send + Sync> {
+        Box::new(Self {
+            kind,
+            message: message.into(),
+        })
+    }
+    pub(crate) fn disconnected(message: impl Into<String>) -> Box<dyn Error + Send + Sync> {
+        Self::new(ExitKind::Disconnected, message)
+    }
+    pub(crate) fn not_found(message: impl Into<String>) -> Box<dyn Error + Send + Sync> {
+        Self::new(ExitKind::NotFound, message)
+    }
+    pub(crate) fn refused(message: impl Into<String>) -> Box<dyn Error + Send + Sync> {
+        Self::new(ExitKind::Refused, message)
+    }
+    pub(crate) fn usage(message: impl Into<String>) -> Box<dyn Error + Send + Sync> {
+        Self::new(ExitKind::Usage, message)
+    }
+}
+
+impl std::fmt::Display for NxError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl Error for NxError {}
+
+pub(crate) fn classify_error(err: &(dyn Error + 'static)) -> ExitKind {
+    if let Some(nx) = err.downcast_ref::<NxError>() {
+        return nx.kind;
+    }
+    if let Some(usb) = err.downcast_ref::<rusb::Error>() {
+        return match usb {
+            rusb::Error::NoDevice
+            | rusb::Error::Pipe
+            | rusb::Error::Io
+            | rusb::Error::Timeout
+            | rusb::Error::Interrupted
+            | rusb::Error::NotFound => ExitKind::Disconnected,
+            rusb::Error::Access | rusb::Error::Busy | rusb::Error::NotSupported => {
+                ExitKind::Refused
+            }
+            _ => ExitKind::General,
+        };
+    }
+    if let Some(io) = err.downcast_ref::<std::io::Error>() {
+        use std::io::ErrorKind::*;
+        return match io.kind() {
+            NotFound => ExitKind::NotFound,
+            PermissionDenied | AlreadyExists => ExitKind::Refused,
+            ConnectionRefused | ConnectionReset | ConnectionAborted | NotConnected
+            | BrokenPipe | TimedOut | UnexpectedEof | HostUnreachable | NetworkUnreachable => {
+                ExitKind::Disconnected
+            }
+            _ => ExitKind::General,
+        };
+    }
+    ExitKind::General
+}
+
+pub(crate) fn wrap_error(
+    err: Box<dyn Error + Send + Sync>,
+    message: String,
+) -> Box<dyn Error + Send + Sync> {
+    NxError::new(classify_error(&*err), message)
+}
+
+fn with_cmd_context<T>(op: &str, target: Option<&str>, res: HostResult<T>) -> HostResult<T> {
+    res.map_err(|e| {
+        let kind = classify_error(&*e);
+        let msg = match target {
+            Some(t) => format!("{op} {t}: {e}"),
+            None => format!("{op}: {e}"),
+        };
+        NxError::new(kind, msg)
+    })
+}
+
 fn decode(request: &[u8; 16], reply: &[u8], transport: &str, address: Option<String>) -> HostResult<Value> {
     if reply.len() != 24 || !reply.starts_with(request) {
         return Err("invalid or stale NX Connect response".into());
@@ -121,8 +217,8 @@ fn connect_usb() -> HostResult<Option<UsbRaw>> {
     };
     let handle = device.open().map_err(|e| -> Box<dyn Error + Send + Sync> {
         match e {
-            rusb::Error::Access => "no permission to use the Switch over USB. See Troubleshooting in the README".into(),
-            rusb::Error::NotSupported => "the Switch has no WinUSB driver yet. See Troubleshooting in the README".into(),
+            rusb::Error::Access => NxError::refused("no permission to use the Switch over USB. See Troubleshooting in the README"),
+            rusb::Error::NotSupported => NxError::refused("the Switch has no WinUSB driver yet. See Troubleshooting in the README"),
             _ => e.into(),
         }
     })?;
@@ -133,7 +229,7 @@ fn connect_usb() -> HostResult<Option<UsbRaw>> {
             return Err(e.into());
         }
         if start.elapsed() > Duration::from_secs(10) {
-            return Err("another program is using the Switch. Wait for it to finish or close it".into());
+            return Err(NxError::refused("another program is using the Switch. Wait for it to finish or close it"));
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -175,7 +271,7 @@ impl Usb {
                 while !rem.is_empty() {
                     let n = u.handle.write_bulk(u.output, rem, timeout)?;
                     if n == 0 {
-                        return Err("short USB write".into());
+                        return Err(NxError::disconnected("short USB write"));
                     }
                     rem = &rem[n..];
                 }
@@ -191,7 +287,7 @@ impl Usb {
                 while !rem.is_empty() {
                     let n = u.handle.read_bulk(u.input, rem, timeout)?;
                     if n == 0 {
-                        return Err("short USB read".into());
+                        return Err(NxError::disconnected("short USB read"));
                     }
                     rem = &mut rem[n..];
                 }
@@ -235,7 +331,7 @@ impl Usb {
         }
         self.probe().map_err(|e| match e.downcast_ref() {
             Some(rusb::Error::Timeout) => {
-                "the Switch is not answering. It may be asleep or busy. Wake it and try again".into()
+                NxError::disconnected("the Switch is not answering. It may be asleep or busy. Wake it and try again")
             }
             _ => e,
         })
@@ -378,8 +474,10 @@ struct RebootArgs {
 struct UnlockArgs {
     /// Must be true to unlock the console.
     confirm: bool,
-    /// Wait up to 25s for USB reconnect and the lock screen to appear (default false).
+    /// Wait for USB reconnect and the lock screen to appear (default false).
     wait: Option<bool>,
+    /// Optional wait timeout in seconds when wait=true (default 60).
+    timeout_secs: Option<u64>,
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -471,7 +569,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Detect the Switch initial lock screen locally, send four A presses only if confirmed, and verify HOME. Set wait=true to wait up to 25s for wake/boot."
+        description = "Detect the Switch initial lock screen locally, send four A presses only if confirmed, and verify HOME. Set wait=true to wait (default 60s) across wake/boot and transient USB drops."
     )]
     async fn device_unlock(
         &self,
@@ -481,7 +579,8 @@ impl Server {
             return Err("unlock requires confirm=true".into());
         }
         let wait = args.wait.unwrap_or(false);
-        tokio::task::spawn_blocking(move || dev::unlock(wait))
+        let timeout = args.timeout_secs.map(|s| Duration::from_secs(s.max(1)));
+        tokio::task::spawn_blocking(move || dev::unlock(wait, timeout))
             .await
             .map_err(|e| e.to_string())?
             .map(|v| v.to_string())
@@ -657,11 +756,12 @@ usage: nx-connect COMMAND
 
 Console
   status                                   show whether the Switch is connected
+  wait [--timeout SEC] [--settle SEC]      wait until connected and settled (exit 3 on timeout)
   watch                                    print the status every second
   screenshot NEW.jpg                       save what is on the screen
   input STEP...                            press buttons, e.g. a, home, lstick:32767,0@500
   detach                                   disconnect the virtual controller
-  unlock --yes [--wait]                    unlock the lock screen
+  unlock --yes [--wait [--timeout SEC]]    unlock the lock screen
 
 Files on the SD card (/SD is a path such as /switch/test.bin)
   ls [/SD]                                 list a folder
@@ -702,10 +802,121 @@ async fn main() -> std::process::ExitCode {
     match run().await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
+            let code = classify_error(&*e) as u8;
             eprintln!("Error: {e}");
-            std::process::ExitCode::FAILURE
+            std::process::ExitCode::from(code)
         }
     }
+}
+
+fn wait_for_ready<F, S>(
+    timeout: Duration,
+    settle: Duration,
+    poll: Duration,
+    mut probe: F,
+    mut sleep: S,
+) -> HostResult<Value>
+where
+    F: FnMut() -> HostResult<Value>,
+    S: FnMut(Duration),
+{
+    let start = Instant::now();
+    let mut stable_since: Option<Instant> = None;
+    loop {
+        match probe() {
+            Ok(mut st) if st["connected"] == true => {
+                // If the module reports home_ready=false right after boot, keep waiting.
+                if st.get("home_ready").and_then(Value::as_bool) == Some(false) {
+                    stable_since = None;
+                } else {
+                    let since = *stable_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= settle {
+                        st["waited_ms"] = json!(start.elapsed().as_millis() as u64);
+                        st["settled_ms"] = json!(since.elapsed().as_millis() as u64);
+                        return Ok(st);
+                    }
+                }
+            }
+            Ok(_) => {
+                stable_since = None;
+            }
+            Err(e) if classify_error(&*e) == ExitKind::Disconnected => {
+                stable_since = None;
+            }
+            Err(e) => return Err(e),
+        }
+        if start.elapsed() >= timeout {
+            return Err(NxError::disconnected(format!(
+                "timed out after {}s waiting for a settled Switch connection",
+                timeout.as_secs()
+            )));
+        }
+        let rem = timeout.saturating_sub(start.elapsed());
+        sleep(poll.min(rem));
+    }
+}
+
+fn parse_wait_args(args: &[String]) -> HostResult<(Duration, Duration)> {
+    let mut timeout = 60u64;
+    let mut settle = 2u64;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--timeout" => {
+                i += 1;
+                timeout = args
+                    .get(i)
+                    .ok_or_else(|| NxError::usage("missing seconds for --timeout"))?
+                    .parse()
+                    .map_err(|_| NxError::usage("invalid seconds for --timeout"))?;
+                if timeout == 0 {
+                    return Err(NxError::usage("--timeout must be >= 1"));
+                }
+            }
+            "--settle" => {
+                i += 1;
+                settle = args
+                    .get(i)
+                    .ok_or_else(|| NxError::usage("missing seconds for --settle"))?
+                    .parse()
+                    .map_err(|_| NxError::usage("invalid seconds for --settle"))?;
+            }
+            other => return Err(NxError::usage(format!("unknown option for wait: {other}"))),
+        }
+        i += 1;
+    }
+    Ok((Duration::from_secs(timeout), Duration::from_secs(settle)))
+}
+
+fn parse_unlock_args(args: &[String]) -> HostResult<(bool, Option<Duration>)> {
+    let mut yes = false;
+    let mut wait = false;
+    let mut timeout = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--yes" => yes = true,
+            "--wait" => wait = true,
+            "--timeout" => {
+                i += 1;
+                let secs: u64 = args
+                    .get(i)
+                    .ok_or_else(|| NxError::usage("missing seconds for --timeout"))?
+                    .parse()
+                    .map_err(|_| NxError::usage("invalid seconds for --timeout"))?;
+                if secs == 0 {
+                    return Err(NxError::usage("--timeout must be >= 1"));
+                }
+                timeout = Some(Duration::from_secs(secs));
+            }
+            other => return Err(NxError::usage(format!("unknown option for unlock: {other}"))),
+        }
+        i += 1;
+    }
+    if !yes {
+        return Err(NxError::refused("unlock requires --yes"));
+    }
+    Ok((wait, timeout))
 }
 
 async fn run() -> HostResult<()> {
@@ -715,25 +926,40 @@ async fn run() -> HostResult<()> {
         [cmd] if matches!(cmd.as_str(), "--version" | "-V") => {
             println!("nx-connect {}", env!("CARGO_PKG_VERSION"))
         }
-        [cmd] if cmd == "build-id" => println!("{}", dev::build()?),
+        [cmd] if cmd == "build-id" => println!("{}", with_cmd_context("build-id", None, dev::build())?),
         [cmd, path] if cmd == "screenshot" => {
-            let data = dev::screenshot()?;
-            std::io::Write::write_all(&mut std::fs::File::create_new(path)?, &data)?;
+            let data = with_cmd_context("screenshot", Some(path), dev::screenshot())?;
+            with_cmd_context("screenshot", Some(path), (|| -> HostResult<()> {
+                std::io::Write::write_all(&mut std::fs::File::create_new(path)?, &data)?;
+                Ok(())
+            })())?;
         }
-        [cmd, yes] if cmd == "unlock" && yes == "--yes" => println!("{}", dev::unlock(false)?),
-        [cmd, yes, flag] if cmd == "unlock" && yes == "--yes" && flag == "--wait" => {
-            println!("{}", dev::unlock(true)?)
+        [cmd, rest @ ..] if cmd == "unlock" => {
+            let (wait, timeout) = parse_unlock_args(rest)?;
+            println!("{}", with_cmd_context("unlock", None, dev::unlock(wait, timeout))?)
+        }
+        [cmd, rest @ ..] if cmd == "wait" => {
+            let (timeout, settle) = parse_wait_args(rest)?;
+            let v = with_cmd_context(
+                "wait",
+                None,
+                wait_for_ready(timeout, settle, Duration::from_millis(500), status, std::thread::sleep),
+            )?;
+            println!("{v}");
         }
         [cmd, rest @ ..] if cmd == "input" && !rest.is_empty() => {
             let steps: Vec<_> = rest
                 .iter()
                 .map(|s| dev::parse_step_spec(s))
                 .collect::<HostResult<_>>()?;
-            println!("{}", dev::input(&steps)?);
+            println!("{}", with_cmd_context("input", None, dev::input(&steps))?);
         }
-        [cmd] if cmd == "detach" => println!("{}", dev::detach()?),
+        [cmd] if cmd == "detach" => println!("{}", with_cmd_context("detach", None, dev::detach())?),
         [cmd, path] if cmd == "install" => {
-            println!("{}", install::install_title(path.as_ref(), install::Storage::Sd)?)
+            println!(
+                "{}",
+                with_cmd_context("install", Some(path), install::install_title(path.as_ref(), install::Storage::Sd))?
+            )
         }
         [cmd, flag, path] if cmd == "install" && matches!(flag.as_str(), "--sd" | "--nand") => {
             let storage = if flag == "--nand" {
@@ -741,72 +967,91 @@ async fn run() -> HostResult<()> {
             } else {
                 install::Storage::Sd
             };
-            println!("{}", install::install_title(path.as_ref(), storage)?)
+            println!(
+                "{}",
+                with_cmd_context("install", Some(path), install::install_title(path.as_ref(), storage))?
+            )
         }
-        [cmd] if cmd == "titles" => println!("{}", install::list_titles()?),
-        [cmd] if cmd == "lan-status" => println!("{}", lan::lan_status()?),
-        [cmd, cidr] if cmd == "lan-setup" => println!("{}", lan::lan_setup(cidr, 7331, None)?),
+        [cmd] if cmd == "titles" => println!("{}", with_cmd_context("titles", None, install::list_titles())?),
+        [cmd] if cmd == "lan-status" => println!("{}", with_cmd_context("lan-status", None, lan::lan_status())?),
+        [cmd, cidr] if cmd == "lan-setup" => {
+            println!("{}", with_cmd_context("lan-setup", Some(cidr), lan::lan_setup(cidr, 7331, None))?)
+        }
         [cmd, cidr, port] if cmd == "lan-setup" => {
-            println!("{}", lan::lan_setup(cidr, port.parse()?, None)?)
+            let p: u16 = port.parse().map_err(|_| NxError::usage("invalid port"))?;
+            println!("{}", with_cmd_context("lan-setup", Some(cidr), lan::lan_setup(cidr, p, None))?)
         }
         [cmd, cidr, port, ip] if cmd == "lan-setup" => {
-            println!("{}", lan::lan_setup(cidr, port.parse()?, Some(ip))?)
+            let p: u16 = port.parse().map_err(|_| NxError::usage("invalid port"))?;
+            println!("{}", with_cmd_context("lan-setup", Some(cidr), lan::lan_setup(cidr, p, Some(ip)))?)
         }
-        [cmd, host] if cmd == "lan-host" => println!("{}", lan::lan_set_host(host)?),
-        [cmd] if cmd == "boot-entries" => println!("{}", dev::boot_entries()?),
-        [cmd, yes] if cmd == "reboot" && yes == "--yes" => println!("{}", dev::reboot(None, true)?),
+        [cmd, host] if cmd == "lan-host" => {
+            println!("{}", with_cmd_context("lan-host", Some(host), lan::lan_set_host(host))?)
+        }
+        [cmd] if cmd == "boot-entries" => println!("{}", with_cmd_context("boot-entries", None, dev::boot_entries())?),
+        [cmd, yes] if cmd == "reboot" && yes == "--yes" => {
+            println!("{}", with_cmd_context("reboot", None, dev::reboot(None, true))?)
+        }
         [cmd, yes, flag] if cmd == "reboot" && yes == "--yes" && flag == "--no-unlock" => {
-            println!("{}", dev::reboot(None, false)?)
+            println!("{}", with_cmd_context("reboot", None, dev::reboot(None, false))?)
         }
         [cmd, yes, target] if cmd == "reboot" && yes == "--yes" => {
-            println!("{}", dev::reboot(Some(target), true)?)
+            println!("{}", with_cmd_context("reboot", Some(target), dev::reboot(Some(target), true))?)
         }
         [cmd, yes, flag, target] if cmd == "reboot" && yes == "--yes" && flag == "--no-unlock" => {
-            println!("{}", dev::reboot(Some(target), false)?)
+            println!("{}", with_cmd_context("reboot", Some(target), dev::reboot(Some(target), false))?)
         }
         [cmd, yes, target, flag] if cmd == "reboot" && yes == "--yes" && flag == "--no-unlock" => {
-            println!("{}", dev::reboot(Some(target), false)?)
+            println!("{}", with_cmd_context("reboot", Some(target), dev::reboot(Some(target), false))?)
         }
-        [cmd, path] if cmd == "update" => println!("{}", dev::update(path.as_ref())?),
+        [cmd, path] if cmd == "update" => {
+            println!("{}", with_cmd_context("update", Some(path), dev::update(path.as_ref()))?)
+        }
 
-        [cmd] if cmd == "ls" => println!("{}", files::manage(Action::List, "/", None)?),
-        [cmd, path] if cmd == "ls" => println!("{}", files::manage(Action::List, path, None)?),
+        [cmd] if cmd == "ls" => println!("{}", with_cmd_context("ls", Some("/"), files::manage(Action::List, "/", None))?),
+        [cmd, path] if cmd == "ls" => println!("{}", with_cmd_context("ls", Some(path), files::manage(Action::List, path, None))?),
         [cmd, path] if cmd == "hash" => {
-            println!("{}", files::hash(path, files::DEFAULT_HASH_TIMEOUT)?)
+            println!("{}", with_cmd_context("hash", Some(path), files::hash(path, files::DEFAULT_HASH_TIMEOUT))?)
         }
         [cmd, flag, secs, path] if cmd == "hash" && flag == "--timeout" => {
-            let secs: u64 = secs.parse()?;
+            let secs: u64 = secs.parse().map_err(|_| NxError::usage("invalid seconds for --timeout"))?;
             if secs == 0 {
-                return Err("timeout must be >= 1 second".into());
+                return Err(NxError::usage("--timeout must be >= 1"));
             }
-            println!("{}", files::hash(path, Duration::from_secs(secs))?)
+            println!("{}", with_cmd_context("hash", Some(path), files::hash(path, Duration::from_secs(secs)))?)
         }
-        [cmd, path] if cmd == "mkdir" => println!("{}", files::manage(Action::Mkdir, path, None)?),
+        [cmd, path] if cmd == "mkdir" => println!("{}", with_cmd_context("mkdir", Some(path), files::manage(Action::Mkdir, path, None))?),
         [cmd, path, dest] if cmd == "mv" => {
-            println!("{}", files::manage(Action::Move, path, Some(dest))?)
+            let label = format!("{path} -> {dest}");
+            println!("{}", with_cmd_context("mv", Some(&label), files::manage(Action::Move, path, Some(dest)))?)
         }
         [cmd, flag, path] if cmd == "rm" && flag == "--yes" => {
-            println!("{}", files::manage(Action::Remove, path, None)?)
+            println!("{}", with_cmd_context("rm", Some(path), files::manage(Action::Remove, path, None))?)
         }
         [cmd, local, remote] if cmd == "push" => {
-            println!("{}", files::transfer(true, local.as_ref(), remote)?)
+            let label = format!("{local} -> {remote}");
+            println!("{}", with_cmd_context("push", Some(&label), files::transfer(true, local.as_ref(), remote))?)
         }
         [cmd, rest @ ..] if cmd == "replace" => {
             let spec = parse_replace_args(rest)?;
-            println!("{}", files::replace_with(&spec)?)
+            let remote = spec.remote.clone();
+            println!("{}", with_cmd_context("replace", Some(&remote), files::replace_with(&spec))?)
         }
         [cmd, rest @ ..] if cmd == "replace-set" => {
             let specs = parse_replace_set_args(rest)?;
-            println!("{}", files::replace_set(&specs)?)
+            let targets: Vec<_> = specs.iter().map(|s| s.remote.as_str()).collect();
+            let label = targets.join(",");
+            println!("{}", with_cmd_context("replace-set", Some(&label), files::replace_set(&specs))?)
         }
         [cmd, remote, local] if cmd == "pull" => {
-            println!("{}", files::transfer(false, local.as_ref(), remote)?)
+            let label = format!("{remote} -> {local}");
+            println!("{}", with_cmd_context("pull", Some(&label), files::transfer(false, local.as_ref(), remote))?)
         }
-        [cmd] if cmd == "status" => println!("{}", status()?),
+        [cmd] if cmd == "status" => println!("{}", with_cmd_context("status", None, status())?),
         [cmd] if cmd == "watch" => loop {
             match status() {
                 Ok(v) => println!("{v}"),
-                Err(e) => eprintln!("{e}"),
+                Err(e) => eprintln!("Error: watch: {e}"),
             }
             std::thread::sleep(Duration::from_secs(1));
         },
@@ -817,9 +1062,7 @@ async fn run() -> HostResult<()> {
                 .waiting()
                 .await?;
         }
-        _ => return Err(format!("unknown command or missing arguments
-
-{USAGE}").into()),
+        _ => return Err(NxError::usage(format!("unknown command or missing arguments\n\n{USAGE}"))),
     }
     Ok(())
 }
@@ -847,10 +1090,10 @@ fn parse_replace_args(args: &[String]) -> HostResult<files::ReplaceSpec> {
         i += 1;
     }
     if !yes {
-        return Err("replace requires --yes".into());
+        return Err(NxError::refused("replace requires --yes"));
     }
     if pos.len() != 2 {
-        return Err("usage: nx-connect replace --yes [--expect-sha256 HEX] [--sd-backup /SD] LOCAL /SD".into());
+        return Err(NxError::usage("usage: nx-connect replace --yes [--expect-sha256 HEX] [--sd-backup /SD] LOCAL /SD"));
     }
     Ok(files::ReplaceSpec {
         local: PathBuf::from(&pos[0]),
@@ -895,10 +1138,10 @@ fn parse_replace_set_args(args: &[String]) -> HostResult<Vec<files::ReplaceSpec>
         i += 1;
     }
     if !yes {
-        return Err("replace-set requires --yes".into());
+        return Err(NxError::refused("replace-set requires --yes"));
     }
     if specs.is_empty() {
-        return Err("replace-set requires at least one --file LOCAL /SD".into());
+        return Err(NxError::usage("replace-set requires at least one --file LOCAL /SD"));
     }
     Ok(specs)
 }
@@ -1009,5 +1252,66 @@ mod tests {
         assert_eq!(set[0].sd_backup.as_deref(), Some("/switch/peak/libil2cpp.so.bak"));
         assert_eq!(set[1].sd_backup, None);
         assert!(parse_replace_set_args(&s(&["--yes"])).is_err());
+    }
+
+    #[test]
+    fn classifies_exit_codes_and_adds_command_context() {
+        let disc: Box<dyn Error + Send + Sync> = Box::new(rusb::Error::NoDevice);
+        let wrapped = with_cmd_context("pull", Some("/switch/a.bin -> a.bin"), Err::<(), _>(disc)).unwrap_err();
+        assert_eq!(classify_error(&*wrapped), ExitKind::Disconnected);
+        assert!(wrapped.to_string().starts_with("pull /switch/a.bin -> a.bin: "));
+
+        let missing = with_cmd_context("ls", Some("/nope"), Err::<(), _>(NxError::not_found("SD path not found"))).unwrap_err();
+        assert_eq!(classify_error(&*missing), ExitKind::NotFound);
+        assert_eq!(missing.to_string(), "ls /nope: SD path not found");
+
+        let refused = with_cmd_context("replace", Some("/atmosphere/package3"), Err::<(), _>(NxError::refused("protected SD path"))).unwrap_err();
+        assert_eq!(classify_error(&*refused), ExitKind::Refused);
+
+        let local_missing: Box<dyn Error + Send + Sync> = Box::new(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"));
+        assert_eq!(classify_error(&*local_missing), ExitKind::NotFound);
+
+        let broken_pipe: Box<dyn Error + Send + Sync> = Box::new(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "eof"));
+        assert_eq!(classify_error(&*broken_pipe), ExitKind::Disconnected);
+
+        let usage = parse_wait_args(&["--nope".into()]).unwrap_err();
+        assert_eq!(classify_error(&*usage), ExitKind::Usage);
+    }
+
+    #[test]
+    fn wait_survives_drops_and_home_startup_and_times_out_with_disconnect_code() {
+        // Unplugged times out with Disconnected exit code.
+        let err = wait_for_ready(
+            Duration::from_millis(20),
+            Duration::ZERO,
+            Duration::from_millis(5),
+            || Ok(json!({"connected": false})),
+            std::thread::sleep,
+        )
+        .unwrap_err();
+        assert_eq!(classify_error(&*err), ExitKind::Disconnected);
+
+        // Transient drop + home_ready=false resets settle timer, then succeeds once settled.
+        let mut step = 0usize;
+        let res = wait_for_ready(
+            Duration::from_secs(2),
+            Duration::from_millis(15),
+            Duration::from_millis(5),
+            || {
+                step += 1;
+                match step {
+                    1 => Ok(json!({"connected": false})),
+                    2 => Ok(json!({"connected": true, "home_ready": false})),
+                    3 => Ok(json!({"connected": true, "home_ready": true})),
+                    4 => Err(Box::new(rusb::Error::NoDevice)), // mid-settle drop!
+                    _ => Ok(json!({"connected": true, "home_ready": true})),
+                }
+            },
+            std::thread::sleep,
+        )
+        .unwrap();
+        assert_eq!(res["connected"], true);
+        assert_eq!(res["home_ready"], true);
+        assert!(step >= 6);
     }
 }
