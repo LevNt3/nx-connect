@@ -405,6 +405,7 @@ fn validate_path(remote: &str) -> HostResult<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub fn transfer(upload: bool, local: &Path, remote: &str) -> HostResult<Value> {
     transfer_with(upload, local, remote, &WritePolicy::default())
 }
@@ -950,6 +951,7 @@ pub fn replace_set_with_policy(specs: &[ReplaceSpec], policy: &WritePolicy) -> H
 }
 
 /// Overwrite one existing SD file after backing it up, then read it back.
+#[cfg(test)]
 pub fn replace(local: &Path, remote: &str) -> HostResult<Value> {
     replace_with_policy(
         &ReplaceSpec {

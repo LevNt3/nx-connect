@@ -28,16 +28,27 @@ Create the `NX_FILES` folder first. It limits where the file tools read and writ
 
 ```sh
 nx-connect status
+nx-connect wait --timeout 90
 nx-connect push notes.txt /nx-test.txt
+nx-connect hash /nx-test.txt
 nx-connect pull /nx-test.txt received.txt
 cmp notes.txt received.txt
 ```
 
-Use existing parent directories and new filenames. The SD path starts with `/` and omits `sdmc:`. Uploads are limited to 4 GiB minus one byte. Both ends hash the stream with SHA-256 and compare before publishing the temporary file. This checks transport integrity, not a second read of the storage medium. The CLI outputs byte count and hash.
+Use existing parent directories and new filenames. The SD path starts with `/` and omits `sdmc:`. Uploads are limited to 4 GiB minus one byte. Both ends hash the transfer stream with SHA-256 and compare before publishing the temporary file. That `sha256` printed by `push` verifies transport integrity, not a second read of the SD card; run `nx-connect hash /SD` (MCP `file_hash`) on a module with `"file_hash":true` to hash an existing file as read back directly on the Switch (in 16 MiB slices, supporting large files; `--timeout SEC`, default 120 s).
 
-MCP exposes `file_upload` and `file_download` with the same arguments in either direction, e.g. `{"local":"example.bin","remote":"/switch/example.bin"}`. Set `NX_FILES` to an existing host directory when launching the MCP server (default `./nx-files`). Local filenames are relative to that directory. The CLI uses ordinary host paths.
+MCP exposes `file_upload`, `file_download` (`{"local":"example.bin","remote":"/switch/example.bin","limit_rate":"500K"}`), and `file_hash` (`{"path":"/switch/example.bin"}`). Set `NX_FILES` to an existing host directory when launching the MCP server (default `./nx-files`). Local filenames are relative to that directory. The CLI uses ordinary host paths.
 
-After an interruption, check whether the destination exists before retrying. An unfinished upload can leave `/nx-connect-<id>.part` on the SD card. The next transfer cleans up a pending transaction in memory. After a reboot, remove only known abandoned temporary files manually. Transfers do not resume.
+### Speed limits and write folder restrictions
+
+- **Speed limit:** pass `--limit-rate RATE` (e.g. `300K`, `2M`, or bytes/sec) to `push`, `pull`, `replace`, or `replace-set`, or set `NX_LIMIT_RATE` (applies to both CLI and MCP). If both are set, the lower limit wins.
+- **Allowed SD write folder:** set `NX_ALLOW_DIR=/switch/peak` (applies to both CLI and MCP) or pass `--allow-dir /switch/peak` on write commands (`push`, `replace`, `replace-set`, `mkdir`, `mv`, `rm`). Writes, renames (source or destination), deletes, `..` traversal, and FAT short names outside that folder are refused with exit code `5`. Read-only commands (`ls`, `pull`, `hash`, `status`) remain allowed. If both `NX_ALLOW_DIR` and `--allow-dir` are set, both must allow the path; built-in protected paths are never weakened.
+
+### Interrupted `push` and `replace` guarantees
+
+- **Interrupted `push`:** data streams to `/nx-connect-<id>.part` at the SD root and is renamed to the target only after both ends confirm the SHA-256. If USB or power drops before that rename, the target file does not exist (never a partial target) and `/nx-connect-<id>.part` may remain until the next transfer or manual cleanup after a reboot. Transfers do not resume.
+- **Interrupted `replace`:** the live file is untouched while streaming to `/nx-connect-<id>.part`. On a USB disconnect during upload, the Switch deletes `.part` and leaves the complete original file intact. Once the Switch receives `FINISH` and begins the local two-step rename (`live -> /nx-connect-<id>.old`, `.part -> live`), it rolls back to the original if the second rename fails; on power loss *between* those two renames, the original survives at `/nx-connect-<id>.old` (and a verified copy is also saved under `~/.local/state/nx-connect/backups/`).
+- **Interrupted `replace-set`:** all files are staged and read-back hashed before any live file is touched; if any upload or check fails, staged files are removed and all originals remain in place. The final rename swap runs inside one Switch request so a USB drop cannot pause mid-swap, and any rename error rolls back every file in the set.
 
 ## Manage SD files
 
@@ -46,11 +57,27 @@ Use the file management build and verify that `status` reports `"file_management
 | CLI | MCP tool | Arguments |
 |---|---|---|
 | `nx-connect ls /` | `file_list` | `path` (CLI defaults to root) |
-| `nx-connect mkdir /demo` | `file_mkdir` | `path` |
-| `nx-connect mv /demo /renamed` | `file_move` | `path`, `destination` |
-| `nx-connect rm --yes /renamed` | `file_delete` | `path`, `confirm: true` |
+| `nx-connect hash [--timeout SEC] /SD` | `file_hash` | `path`, `timeout_secs` (optional) |
+| `nx-connect mkdir [--allow-dir /DIR] /demo` | `file_mkdir` | `path` |
+| `nx-connect mv [--allow-dir /DIR] /demo /renamed` | `file_move` | `path`, `destination` |
+| `nx-connect rm --yes [--allow-dir /DIR] /renamed` | `file_delete` | `path`, `confirm: true` |
 
-To overwrite an existing file, run `nx-connect replace --yes LOCAL /SD` (MCP `file_replace` with `confirm: true`) on a module that reports `"file_replace":true` (Switch V2 only). The old file is saved and verified under `~/.local/state/nx-connect/backups/` first, and the new one is read back afterward. Among the protected paths below, only `/switchroot`, `/EFI` and `/bootloader/ini` accept replacements and new folders. If power is lost mid-swap, the old file remains at the SD root as `/nx-connect-<id>.old`.
+To overwrite an existing file, run `nx-connect replace --yes LOCAL /SD` (MCP `file_replace` with `confirm: true`) on a module that reports `"file_replace":true` (Switch V2 only). By default the old file is backed up under `~/.local/state/nx-connect/backups/` first, and the new one is verified afterward (using on-Switch `hash` when `"file_hash":true`, or full read-back on older modules). Optional guards:
+
+- `--expect-sha256 HEX` (`expected_sha256` in MCP): refuse with no SD changes if the existing file's SHA-256 differs.
+- `--sd-backup /SD/BAK` (`sd_backup` in MCP): keep the old file at that SD path instead of deleting it; refuses with no changes if that backup path already exists.
+
+To swap 1–8 related files together (for example `libil2cpp.so` and `code.apk`) in one Switch commit on a module with `"replace_set":true`, use `replace-set` (MCP `file_replace_set`):
+
+```sh
+nx-connect replace-set --yes \
+  --file ./libil2cpp.so /switch/peak/libil2cpp.so \
+    --expect-sha256 "$OLD_LIB_SHA" --sd-backup /switch/peak/libil2cpp.so.bak \
+  --file ./code.apk /switch/peak/code.apk \
+    --expect-sha256 "$OLD_APK_SHA" --sd-backup /switch/peak/code.apk.bak
+```
+
+Among the protected paths below, only `/switchroot`, `/EFI` and `/bootloader/ini` accept replacements and new folders. If power is lost mid-swap, the old file remains at `/nx-connect-<id>.old` (or the specified `--sd-backup` path).
 
 Listings include names, types and file sizes. Use an absolute SD path without a trailing slash. Moves and renames require a new destination in an existing parent directory. Deletion is permanent and limited to one file or one empty directory. Confirm the exact path before removal. If the USB connection drops, list the parent directories before retrying.
 
@@ -72,11 +99,12 @@ For older versions, follow the [offline upgrade steps](../README.md#troubleshoot
 | CLI | MCP |
 |---|---|
 | `build-id` | `device_build` |
+| `wait [--timeout SEC] [--settle SEC]` | — |
 | `update ../SD/atmosphere/contents/420000004e584301/exefs.nsp` | `device_update` |
 | `boot-entries` | `boot_entries` |
 | `reboot --yes [--no-unlock] [TARGET]` | `device_reboot` (`target`, `unlock` optional) |
 | `screenshot NEW.jpg` | `screenshot` returns a JPEG |
-| `unlock --yes [--wait]` | `device_unlock` (`wait` optional) |
+| `unlock --yes [--wait [--timeout SEC]]` | `device_unlock` (`wait`, `timeout_secs` optional) |
 | `input STEP...` | `controller_input` |
 | `detach` | `controller_detach` |
 | `install [--sd\|--nand] FILE` | `game_install` (`confirm: true`) |
@@ -89,7 +117,22 @@ For MCP set `NX_BUILD` to the trusted package path at server launch. Update, reb
 
 1. Update with a trusted NX Connect package (up to 508 KiB with the new updater, 256 KiB on older builds). The host checks the running build, saves and verifies the old file under `~/.local/state/nx-connect/backups/`, then stages a snapshot. The module checks both hashes and keeps the previous file as `backup-*` beside the live file. The host reads back the replacement. If unchanged, no update is needed.
 2. After successful verification, request reboot. Allow over 120 seconds for the MCP call. For an emuMMC reboot, the CLI and MCP request one local unlock unless you pass `--no-unlock` or `unlock: false`. On builds with `boot_unlock: true`, the Switch consumes a single-use SD request (expires after 120 seconds) once the HOME menu is running. It looks for two consecutive dark-theme lock screens for up to 30 seconds, checks for an active game and sends four A presses once if idle. The host checks the running build, reads the button count and checks HOME without sending more input. Older modules use host-side detection. A normal power-on without a pending request does not send input. While the unlock runs, screenshots and input are refused. If it ever hangs, USB keeps working, and after 45 seconds you can update or reboot as usual.
-3. For manual wakes, run `unlock --yes` (or `unlock --yes --wait` / MCP `wait: true` to wait up to 25 s for USB + lock screen). Inspect a fresh screenshot before testing if `home_verified` is false. A console left on the lock screen soon falls asleep and shows a black screenshot. Run `input HOME`, then unlock right away.
+3. For manual wakes or post-boot scripts, run `nx-connect wait --timeout 90` (waits until connected, `home_ready` is true when supported, and the link stays up for `--settle` seconds, default 2 s; exits `3` on timeout) and/or `unlock --yes --wait` (`--timeout SEC`, default 60 s). With `--wait`, `unlock` reconnects across transient USB drops before or after the button press, while never re-sending the button press itself if `UNLOCK` fails. Inspect a fresh screenshot before testing if `home_verified` is false. A console left on the lock screen soon falls asleep and shows a black screenshot. Run `input HOME`, then unlock right away.
+
+Starting with module protocol `11` (`"sys_info":true`), `status` also reports `sd_free_bytes`, `sd_total_bytes`, `running_title_id` (16-hex title ID or `"none"`), and `home_ready`.
+
+### Scripting errors and exit codes
+
+CLI errors name the failing command and path (for example `Error: pull /switch/a.bin -> a.bin: ...`) and exit with stable codes:
+
+| Exit code | Meaning |
+|---:|---|
+| `0` | Success |
+| `1` | General, I/O, or verification error |
+| `2` | Invalid arguments or usage error |
+| `3` | Switch disconnected, USB/LAN connection lost, or `wait` timed out |
+| `4` | SD or local file not found |
+| `5` | Refused (protected path, outside `NX_ALLOW_DIR`/`--allow-dir`, destination/backup exists, expected SHA-256 mismatch, missing `--yes`, or Switch busy) |
 
 Starting with module 0.3.3, a stalled screenshot times out after about 5 seconds. You can then check status and copy logs if the system is still responsive. Further screenshots fail immediately until the first capture finishes. A system-wide freeze may still require a restart.
 
