@@ -21,7 +21,7 @@ $(OUT)/exefs.nsp: main.c files.c dev.c install.c lan.c lock.c screen.c dev.h fil
 # Runs on the computer with its own C compiler. devkitPro is not needed.
 test:
 	mkdir -p build
-	cc -std=gnu11 -Wall -Wextra -Werror -Itests tests/files_test.c files.c -o build/files_test
+	cc -std=gnu11 -Wall -Wextra -Werror -DHASH_SLICE=524288 -Itests tests/files_test.c files.c -o build/files_test
 	build/files_test
 	cc -std=gnu11 -Wall -Wextra -Werror -pthread -Itests tests/screen_test.c screen.c -o build/screen_test
 	build/screen_test

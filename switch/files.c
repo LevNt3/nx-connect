@@ -7,8 +7,11 @@
 #include <string.h>
 #include <strings.h>
 
-enum { PUT = 1, GET, FINISH = 5, ABORT = 6, LIST, NEXT, MKDIR, MOVE, REMOVE, REPLACE = 26 };
+enum { PUT = 1, GET, FINISH = 5, ABORT = 6, LIST, NEXT, MKDIR, MOVE, REMOVE, REPLACE = 26, HASH = 27, SYS_INFO = 28 };
 enum { INVALID = 0xff000001, EXISTS, MISMATCH, NO_SPACE, PROTECTED };
+#ifndef HASH_SLICE
+#define HASH_SLICE (16 * 1024 * 1024)
+#endif
 
 u8 io_buf[2][STREAM_CHUNK] __attribute__((aligned(4096)));
 
@@ -16,7 +19,7 @@ static struct {
     FsFileSystem sd;
     FsFile file;
     FsDir dir;
-    bool listing;
+    bool listing, hashing;
     bool mounted, opened, upload, staged, replace;
     char path[FS_MAX_PATH], temp[FS_MAX_PATH];
     u64 id, size, offset;
@@ -343,6 +346,25 @@ static Result process(u8 *p, u32 *out) {
         if (R_SUCCEEDED(rc)) *out = 8;
         return rc;
     }
+    if (op == SYS_INFO) {
+        if (len || size) return INVALID;
+        if (tx.opened || tx.listing || install_active()) return BUSY;
+        u64 free_bytes = UINT64_MAX, total_bytes = UINT64_MAX, title_id = UINT64_MAX;
+        u8 flags = 0;
+        if (R_SUCCEEDED(mount_sd())) {
+            s64 v = 0;
+            if (R_SUCCEEDED(fsFsGetFreeSpace(&tx.sd, "/", &v)) && v >= 0) free_bytes = (u64)v;
+            if (R_SUCCEEDED(fsFsGetTotalSpace(&tx.sd, "/", &v)) && v >= 0) total_bytes = (u64)v;
+            reset();
+        }
+        dev_runtime_info(&title_id, &flags);
+        memcpy(p + 24, &free_bytes, 8);
+        memcpy(p + 32, &total_bytes, 8);
+        memcpy(p + 40, &title_id, 8);
+        p[48] = flags;
+        *out = 25;
+        return 0;
+    }
     if (op >= INST_NCA && op <= INST_LIST) {
         if (tx.opened || tx.listing) return BUSY;
         return install_request(p, len, out);
@@ -356,6 +378,57 @@ static Result process(u8 *p, u32 *out) {
         return dev_request(&tx.sd, p, len, out);
     }
     if (install_active()) return BUSY;
+    if (op == HASH) {
+        if (size) return INVALID;
+        if (len > 0) {
+            if (!valid_path(p + 32, len)) return INVALID;
+            reset();
+            memcpy(tx.path, p + 32, len);
+            Result rc = mount_sd();
+            if (R_FAILED(rc)) return rc;
+            FsDirEntryType type;
+            rc = fsFsGetEntryType(&tx.sd, tx.path, &type);
+            if (R_FAILED(rc)) return rc;
+            if (type != FsDirEntryType_File) return INVALID;
+            rc = fsFsOpenFile(&tx.sd, tx.path, FsOpenMode_Read, &tx.file);
+            if (R_FAILED(rc)) return rc;
+            tx.opened = true;
+            s64 bytes = 0;
+            rc = fsFileGetSize(&tx.file, &bytes);
+            if (R_FAILED(rc)) return rc;
+            if (bytes < 0) return INVALID;
+            tx.size = (u64)bytes;
+            tx.offset = 0;
+            tx.id = id;
+            tx.hashing = true;
+            sha256ContextCreate(&tx.sha);
+        } else if (!tx.hashing || !tx.opened || id != tx.id) {
+            return INVALID;
+        }
+        u64 left = tx.size - tx.offset;
+        u64 slice = left > HASH_SLICE ? HASH_SLICE : left;
+        while (slice > 0) {
+            u32 want = slice > STREAM_CHUNK ? STREAM_CHUNK : (u32)slice;
+            u64 got = 0;
+            Result rc = fsFileRead(&tx.file, (s64)tx.offset, io_buf[1], want, 0, &got);
+            if (R_FAILED(rc)) return rc;
+            if (got != want) return MISMATCH;
+            sha256ContextUpdate(&tx.sha, io_buf[1], want);
+            tx.offset += want;
+            slice -= want;
+        }
+        bool done = tx.offset == tx.size;
+        p[24] = done ? 1 : 0;
+        memcpy(p + 25, &tx.offset, 8);
+        memcpy(p + 33, &tx.size, 8);
+        *out = 17;
+        if (done) {
+            sha256ContextGetHash(&tx.sha, p + 41);
+            *out = 49;
+            reset();
+        }
+        return 0;
+    }
     if (op >= LIST && op <= REMOVE) return manage(op, id, size, p, len, out);
     if (op == PUT || op == GET || op == REPLACE) {
         Result rc = begin(op, id, size, p + 32, len);
@@ -366,7 +439,7 @@ static Result process(u8 *p, u32 *out) {
     }
     if (!tx.opened || id != tx.id) return INVALID;
     if (op == ABORT) return 0;
-    if (op != FINISH) return INVALID;
+    if (op != FINISH || tx.hashing) return INVALID;
     if (R_FAILED(tx.io_rc)) return tx.io_rc;
     if (tx.offset != tx.size || len != 32) return INVALID;
     u8 hash[32];

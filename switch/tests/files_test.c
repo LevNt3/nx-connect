@@ -8,7 +8,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-enum { PUT = 1, GET = 2, FINISH = 5, MKDIR = 9, MOVE = 10, REMOVE = 11, REPLACE = 26 };
+enum { PUT = 1, GET = 2, FINISH = 5, ABORT = 6, MKDIR = 9, MOVE = 10, REMOVE = 11, REPLACE = 26, HASH = 27, SYS_INFO = 28 };
 enum { INVALID = 0xff000001, EXISTS, MISMATCH, NO_SPACE, PROTECTED, MISSING = 0x202, IO_FAILED = 0x1234 };
 
 static char root[128];
@@ -59,6 +59,7 @@ Result fsFsGetEntryType(FsFileSystem *fs, const char *path, FsDirEntryType *type
     return 0;
 }
 Result fsFsGetFreeSpace(FsFileSystem *fs, const char *path, s64 *space) { (void)fs; (void)path; *space = 1LL << 40; return 0; }
+Result fsFsGetTotalSpace(FsFileSystem *fs, const char *path, s64 *space) { (void)fs; (void)path; *space = 2LL << 40; return 0; }
 Result fsFsOpenFile(FsFileSystem *fs, const char *path, u32 mode, FsFile *file) {
     (void)fs;
     file->fd = open(host(path), mode & FsOpenMode_Write ? O_RDWR : O_RDONLY);
@@ -109,6 +110,9 @@ bool lan_is_active(void) { return false; }
 bool io_read_exact(void *buf, size_t n) { (void)buf; (void)n; return false; }
 bool io_write_all(const void *buf, size_t n) { (void)buf; (void)n; return false; }
 Result lan_get_info(u8 out[8]) { (void)out; return IO_FAILED; }
+static u64 mock_title_id;
+static u8 mock_flags = 1;
+void dev_runtime_info(u64 *title_id, u8 *flags) { *title_id = mock_title_id; *flags = mock_flags; }
 Result dev_request(FsFileSystem *sd, u8 *p, u32 len, u32 *out) { (void)sd; (void)p; (void)len; (void)out; return IO_FAILED; }
 void send_screen(void) {}
 Result install_request(u8 *p, u32 len, u32 *out) { (void)p; (void)len; (void)out; return IO_FAILED; }
@@ -241,6 +245,75 @@ static void paired_swap(void) {
     }
 }
 
+static void hash_and_sys_info(void) {
+    // Empty file hashes in a single round-trip.
+    FILE *empty = fopen(host("/empty.bin"), "wb");
+    if (!empty || fclose(empty)) exit(2);
+    id++;
+    CHECK(control(HASH, 0, "/empty.bin", 10) == 0);
+    u32 out_len = 0;
+    memcpy(&out_len, reply + 20, 4);
+    u64 off = 0, sz = 1;
+    memcpy(&off, reply + 25, 8);
+    memcpy(&sz, reply + 33, 8);
+    Sha256Context sha;
+    u8 want[32];
+    sha256ContextCreate(&sha);
+    sha256ContextGetHash(&sha, want);
+    CHECK(out_len == 49 && reply[24] == 1 && off == 0 && sz == 0 && !memcmp(reply + 41, want, 32));
+
+    // Multi-slice file (3 MB > 512 KiB test slice) completes across multiple HASH calls.
+    CHECK(send_new(PUT, "/big.bin", false, sizeof new_data) == 0);
+    sha256ContextCreate(&sha);
+    sha256ContextUpdate(&sha, new_data, sizeof new_data);
+    sha256ContextGetHash(&sha, want);
+    id++;
+    int steps = 0;
+    u32 rc = control(HASH, 0, "/big.bin", 8);
+    while (rc == 0) {
+        steps++;
+        memcpy(&out_len, reply + 20, 4);
+        memcpy(&off, reply + 25, 8);
+        memcpy(&sz, reply + 33, 8);
+        CHECK(sz == sizeof new_data);
+        if (reply[24] == 1) {
+            CHECK(out_len == 49 && off == sizeof new_data && !memcmp(reply + 41, want, 32));
+            break;
+        }
+        CHECK(out_len == 17 && reply[24] == 0 && off > 0 && off < sizeof new_data);
+        rc = control(HASH, 0, "", 0);
+    }
+    CHECK(rc == 0 && steps > 1);
+
+    // Aborting mid-hash and rejecting FINISH while hashing.
+    id++;
+    CHECK(control(HASH, 0, "/big.bin", 8) == 0 && reply[24] == 0);
+    CHECK(control(SYS_INFO, 0, "", 0) == BUSY);
+    CHECK(control(FINISH, 0, want, 32) == INVALID); // resets tx
+    CHECK(control(HASH, 0, "", 0) == INVALID);
+    id++;
+    CHECK(control(HASH, 0, "/big.bin", 8) == 0 && reply[24] == 0);
+    CHECK(control(ABORT, 0, "", 0) == 0);
+    CHECK(control(HASH, 0, "/missing.bin", 12) == MISSING);
+    CHECK(control(HASH, 0, "/switchroot/w", 13) == INVALID);
+
+    // SYS_INFO reports SD free/total space, running title ID, and HOME flag.
+    mock_title_id = 0x0100cd801ce5e000ULL;
+    mock_flags = 1;
+    id++;
+    CHECK(control(SYS_INFO, 0, "", 0) == 0);
+    memcpy(&out_len, reply + 20, 4);
+    u64 free_b = 0, total_b = 0, tid = 0;
+    memcpy(&free_b, reply + 24, 8);
+    memcpy(&total_b, reply + 32, 8);
+    memcpy(&tid, reply + 40, 8);
+    CHECK(out_len == 25 && free_b == (1ULL << 40) && total_b == (2ULL << 40) && tid == mock_title_id && reply[48] == 1);
+    mock_title_id = 0;
+    CHECK(control(SYS_INFO, 0, "", 0) == 0);
+    memcpy(&tid, reply + 40, 8);
+    CHECK(tid == 0);
+}
+
 int main(void) {
     static const char file[] = "/switchroot/w/bl33.bin";
     strcpy(root, "/tmp/nx-files-test-XXXXXX");
@@ -297,6 +370,7 @@ int main(void) {
 
     paired_swap();
     interrupted_log();
+    hash_and_sys_info();
 
     char cmd[160];
     snprintf(cmd, sizeof cmd, "rm -r '%s'", root);

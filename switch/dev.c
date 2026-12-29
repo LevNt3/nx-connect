@@ -23,6 +23,22 @@ static bool home_started(void) {
     return R_SUCCEEDED(rc);
 }
 
+void dev_runtime_info(u64 *title_id, u8 *flags) {
+    *title_id = UINT64_MAX;
+    *flags = 0;
+    if (R_FAILED(pmdmntInitialize())) return;
+    u64 pid = 0;
+    Result rc = pmdmntGetApplicationProcessId(&pid);
+    if (rc == 0x20f) {
+        *title_id = 0;
+    } else if (R_SUCCEEDED(rc)) {
+        u64 tid = 0;
+        if (R_SUCCEEDED(pmdmntGetProgramId(&tid, pid))) *title_id = tid;
+    }
+    if (R_SUCCEEDED(pmdmntGetProcessId(&pid, 0x0100000000001000ULL))) *flags |= 1;
+    pmdmntExit();
+}
+
 static u8 boot_presses;
 static bool unlocking;
 static u64 unlock_start;

@@ -39,6 +39,7 @@ Result fsFsDeleteDirectory(FsFileSystem *fs, const char *path);
 Result fsFsRenameDirectory(FsFileSystem *fs, const char *from, const char *to);
 Result fsFsGetEntryType(FsFileSystem *fs, const char *path, FsDirEntryType *type);
 Result fsFsGetFreeSpace(FsFileSystem *fs, const char *path, s64 *space);
+Result fsFsGetTotalSpace(FsFileSystem *fs, const char *path, s64 *space);
 Result fsFsOpenFile(FsFileSystem *fs, const char *path, u32 mode, FsFile *file);
 Result fsFsOpenDirectory(FsFileSystem *fs, const char *path, u32 mode, FsDir *dir);
 Result fsDirRead(FsDir *dir, s64 *count, size_t max, FsDirectoryEntry *entries);

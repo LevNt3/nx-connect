@@ -37,7 +37,8 @@ fn decode(request: &[u8; 16], reply: &[u8], transport: &str, address: Option<Str
         "development":reply[23]>=1, "controller":reply[23]>=2, "install":reply[23]>=3,
         "boot_select":reply[23]>=4, "lan_support":reply[23]>=5,
         "unlock_request":reply[23]>=6, "boot_unlock":reply[23]>=7, "lan_discovery":reply[23]>=8,
-        "file_replace":reply[23]>=9, "title_pages":reply[23]>=10
+        "file_replace":reply[23]>=9, "title_pages":reply[23]>=10,
+        "file_hash":reply[23]>=11, "sys_info":reply[23]>=11, "replace_set":reply[23]>=11
     });
     if let Some(addr) = address {
         obj["address"] = json!(addr);
@@ -58,7 +59,19 @@ enum Usb {
 
 fn status() -> HostResult<Value> {
     match connect()? {
-        Some(usb) => usb.status(),
+        Some(usb) => {
+            let mut st = usb.status()?;
+            if st["sys_info"] == true {
+                if let Some(extra) = files::query_sys_info(&usb)? {
+                    if let (Some(dst), Some(src)) = (st.as_object_mut(), extra.as_object()) {
+                        for (k, v) in src {
+                            dst.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+            Ok(st)
+        }
         None => Ok(json!({"connected":false,"transport":"none"})),
     }
 }
@@ -290,6 +303,14 @@ async fn copy_tool(args: CopyArgs, upload: bool) -> Result<String, String> {
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
+struct HashArgs {
+    /// Absolute SD file path, for example /switch/peak/libil2cpp.so.
+    path: String,
+    /// Optional overall timeout in seconds (default 120).
+    timeout_secs: Option<u64>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 struct SdPath {
     path: String,
 }
@@ -497,6 +518,15 @@ impl Server {
     async fn file_list(&self, Parameters(args): Parameters<SdPath>) -> Result<String, String> {
         manage_tool(Action::List, args.path, None).await
     }
+    #[tool(description = "Compute the SHA-256 and size of an existing file directly on the Switch SD card.")]
+    async fn file_hash(&self, Parameters(args): Parameters<HashArgs>) -> Result<String, String> {
+        let timeout = Duration::from_secs(args.timeout_secs.unwrap_or(120).max(1));
+        tokio::task::spawn_blocking(move || files::hash(&args.path, timeout))
+            .await
+            .map_err(|e| e.to_string())?
+            .map(|v| v.to_string())
+            .map_err(|e| e.to_string())
+    }
     #[tool(description = "Create one SD directory in an existing parent.")]
     async fn file_mkdir(&self, Parameters(args): Parameters<SdPath>) -> Result<String, String> {
         manage_tool(Action::Mkdir, args.path, None).await
@@ -575,7 +605,8 @@ Console
 
 Files on the SD card (/SD is a path such as /switch/test.bin)
   ls [/SD]                                 list a folder
-  push LOCAL /SD                           copy a file to the Switch
+  hash [--timeout SEC] /SD                 compute SHA-256 of an existing SD file on the Switch
+  push LOCAL /SD                           copy a file to the Switch (verifies transfer stream)
   pull /SD LOCAL                           copy a file from the Switch
   replace --yes LOCAL /SD                  overwrite a file, keeping a backup
   mkdir /SD                                create a folder
@@ -677,6 +708,16 @@ async fn run() -> HostResult<()> {
 
         [cmd] if cmd == "ls" => println!("{}", files::manage(Action::List, "/", None)?),
         [cmd, path] if cmd == "ls" => println!("{}", files::manage(Action::List, path, None)?),
+        [cmd, path] if cmd == "hash" => {
+            println!("{}", files::hash(path, files::DEFAULT_HASH_TIMEOUT)?)
+        }
+        [cmd, flag, secs, path] if cmd == "hash" && flag == "--timeout" => {
+            let secs: u64 = secs.parse()?;
+            if secs == 0 {
+                return Err("timeout must be >= 1 second".into());
+            }
+            println!("{}", files::hash(path, Duration::from_secs(secs))?)
+        }
         [cmd, path] if cmd == "mkdir" => println!("{}", files::manage(Action::Mkdir, path, None)?),
         [cmd, path, dest] if cmd == "mv" => {
             println!("{}", files::manage(Action::Move, path, Some(dest))?)
@@ -768,6 +809,12 @@ mod tests {
         assert_eq!(decode(req, &reply, "usb", None).unwrap()["title_pages"], false);
         reply[23] = 10;
         assert_eq!(decode(req, &reply, "usb", None).unwrap()["title_pages"], true);
+        assert_eq!(decode(req, &reply, "usb", None).unwrap()["file_hash"], false);
+        assert_eq!(decode(req, &reply, "usb", None).unwrap()["sys_info"], false);
+        reply[23] = 11;
+        assert_eq!(decode(req, &reply, "usb", None).unwrap()["file_hash"], true);
+        assert_eq!(decode(req, &reply, "usb", None).unwrap()["sys_info"], true);
+        assert_eq!(decode(req, &reply, "usb", None).unwrap()["replace_set"], true);
         reply[21] = 0;
         reply[23] = 0;
         assert!(decode(req, &reply[..23], "usb", None).is_err());

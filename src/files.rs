@@ -5,7 +5,7 @@ use std::{
     fs::File,
     io::{Read, Seek, Write},
     path::{Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tempfile::NamedTempFile;
 
@@ -17,6 +17,9 @@ const GET: u8 = 2;
 const FINISH: u8 = 5;
 pub(crate) const ABORT: u8 = 6;
 const REPLACE: u8 = 26;
+const HASH: u8 = 27;
+const SYS_INFO: u8 = 28;
+pub(crate) const DEFAULT_HASH_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub(crate) fn build_control(buf: &mut Vec<u8>, id: &[u8; 8], size: u64, op: u8, data: &[u8]) {
     buf.clear();
@@ -302,6 +305,107 @@ fn write_backup(backup: &Path, old: &[u8]) -> HostResult<()> {
     Ok(())
 }
 
+pub(crate) fn query_sys_info(usb: &Usb) -> HostResult<Option<Value>> {
+    let id = (SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64).to_le_bytes();
+    let mut packet = Vec::with_capacity(64);
+    build_control(&mut packet, &id, 0, SYS_INFO, &[]);
+    let mut reply = [0; CONTROL_SIZE];
+    let n = usb.exchange(&packet, &mut reply, TIMEOUT)?;
+    match parse_reply(&packet, &reply[..n]) {
+        Ok(body) => Ok(Some(decode_sys_info(body)?)),
+        Err(e) if e.to_string().contains("startup unlock") => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn decode_sys_info(body: &[u8]) -> HostResult<Value> {
+    if body.len() != 25 {
+        return Err("invalid system info reply".into());
+    }
+    let free = u64::from_le_bytes(body[0..8].try_into()?);
+    let total = u64::from_le_bytes(body[8..16].try_into()?);
+    let tid = u64::from_le_bytes(body[16..24].try_into()?);
+    let mut obj = json!({"home_ready": (body[24] & 1) != 0});
+    if free != u64::MAX {
+        obj["sd_free_bytes"] = json!(free);
+    }
+    if total != u64::MAX {
+        obj["sd_total_bytes"] = json!(total);
+    }
+    if tid == 0 {
+        obj["running_title_id"] = json!("none");
+    } else if tid != u64::MAX {
+        obj["running_title_id"] = json!(format!("{tid:016x}"));
+    }
+    Ok(obj)
+}
+
+fn hash_with_steps<F>(remote: &str, timeout: Duration, mut step: F) -> HostResult<Value>
+where
+    F: FnMut(bool) -> HostResult<Vec<u8>>,
+{
+    let start = Instant::now();
+    let mut first = true;
+    let mut last_offset = 0u64;
+    let mut expected_size = None;
+    loop {
+        if !first && start.elapsed() >= timeout {
+            return Err(format!("hash timed out after {}s", timeout.as_secs()).into());
+        }
+        let body = step(first)?;
+        first = false;
+        if body.len() < 17 {
+            return Err("invalid hash reply".into());
+        }
+        let done = body[0];
+        let offset = u64::from_le_bytes(body[1..9].try_into()?);
+        let size = u64::from_le_bytes(body[9..17].try_into()?);
+        if let Some(prev) = expected_size {
+            if size != prev {
+                return Err("file size changed while hashing".into());
+            }
+        } else {
+            expected_size = Some(size);
+        }
+        if offset < last_offset || offset > size {
+            return Err("invalid hash progress".into());
+        }
+        if done == 0 {
+            if body.len() != 17 || (size > 0 && offset == last_offset) {
+                return Err("invalid hash progress".into());
+            }
+            last_offset = offset;
+            continue;
+        }
+        if done != 1 || body.len() != 49 || offset != size {
+            return Err("invalid hash digest reply".into());
+        }
+        let hex: String = body[17..49].iter().map(|b| format!("{b:02x}")).collect();
+        return Ok(json!({"sd_path": remote, "bytes": size, "sha256": hex}));
+    }
+}
+
+pub(crate) fn hash_on(tx: &mut Transfer, remote: &str, timeout: Duration) -> HostResult<Value> {
+    let result = hash_with_steps(remote, timeout, |first| {
+        let data = if first { remote.as_bytes() } else { &[] };
+        Ok(tx.control(HASH, 0, data)?.to_vec())
+    });
+    if result.is_err() {
+        let _ = tx.control(ABORT, 0, &[]);
+    }
+    result
+}
+
+/// Compute SHA-256 of an existing SD card file on the Switch.
+pub fn hash(remote: &str, timeout: Duration) -> HostResult<Value> {
+    validate_path(remote)?;
+    let mut tx = Transfer::open(true)?;
+    if tx.usb.status()?["file_hash"] != true {
+        return Err("update NX Connect to a build with file hashing first".into());
+    }
+    hash_on(&mut tx, remote, timeout)
+}
+
 /// Mirror of the module's rule, so a protected file is refused before it is downloaded.
 fn replaceable(remote: &str) -> bool {
     let path = remote.to_ascii_lowercase();
@@ -478,5 +582,76 @@ mod tests {
                 .to_string()
                 .contains("free space")
         );
+    }
+
+    #[test]
+    fn hashes_empty_and_multi_slice_replies_and_checks_timeout() {
+        let empty = hash_with_steps("/empty.bin", Duration::from_secs(5), |first| {
+            assert!(first);
+            let mut out = vec![1u8];
+            out.extend_from_slice(&0u64.to_le_bytes());
+            out.extend_from_slice(&0u64.to_le_bytes());
+            out.extend_from_slice(&[0xab; 32]);
+            Ok(out)
+        })
+        .unwrap();
+        assert_eq!(empty["bytes"], 0);
+        assert_eq!(empty["sha256"], "ab".repeat(32));
+
+        let mut step = 0u64;
+        let total = 3 * 16 * 1024 * 1024u64;
+        let multi = hash_with_steps("/big.bin", Duration::from_secs(5), |first| {
+            assert_eq!(first, step == 0);
+            step += 1;
+            let off = step * 16 * 1024 * 1024;
+            let done = u8::from(off == total);
+            let mut out = vec![done];
+            out.extend_from_slice(&off.to_le_bytes());
+            out.extend_from_slice(&total.to_le_bytes());
+            if done == 1 {
+                out.extend_from_slice(&[0x12; 32]);
+            }
+            Ok(out)
+        })
+        .unwrap();
+        assert_eq!(step, 3);
+        assert_eq!(multi["bytes"], total);
+        assert_eq!(multi["sha256"], "12".repeat(32));
+
+        let timed = hash_with_steps("/slow.bin", Duration::ZERO, |_| {
+            let mut out = vec![0u8];
+            out.extend_from_slice(&1024u64.to_le_bytes());
+            out.extend_from_slice(&4096u64.to_le_bytes());
+            Ok(out)
+        })
+        .unwrap_err();
+        assert!(timed.to_string().contains("timed out"));
+
+        let stalled = hash_with_steps("/stall.bin", Duration::from_secs(5), |_| {
+            let mut out = vec![0u8];
+            out.extend_from_slice(&0u64.to_le_bytes());
+            out.extend_from_slice(&4096u64.to_le_bytes());
+            Ok(out)
+        })
+        .unwrap_err();
+        assert!(stalled.to_string().contains("progress"));
+
+        let mut info = Vec::new();
+        info.extend_from_slice(&1000u64.to_le_bytes());
+        info.extend_from_slice(&5000u64.to_le_bytes());
+        info.extend_from_slice(&0x0100cd801ce5e000u64.to_le_bytes());
+        info.push(1);
+        let parsed = decode_sys_info(&info).unwrap();
+        assert_eq!(parsed["sd_free_bytes"], 1000);
+        assert_eq!(parsed["sd_total_bytes"], 5000);
+        assert_eq!(parsed["running_title_id"], "0100cd801ce5e000");
+        assert_eq!(parsed["home_ready"], true);
+
+        info[16..24].copy_from_slice(&0u64.to_le_bytes());
+        info[24] = 0;
+        let idle_info = decode_sys_info(&info).unwrap();
+        assert_eq!(idle_info["running_title_id"], "none");
+        assert_eq!(idle_info["home_ready"], false);
+        assert!(decode_sys_info(&info[..24]).is_err());
     }
 }
