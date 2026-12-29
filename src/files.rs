@@ -283,16 +283,23 @@ pub(crate) fn save_backup(current: &NamedTempFile, ext: &str) -> HostResult<Path
     std::fs::create_dir_all(&dir)?;
     let hash: String = Sha256::digest(&old).iter().map(|b| format!("{b:02x}")).collect();
     let backup = dir.join(format!("{hash}.{ext}"));
-    if !backup.try_exists()? {
-        let mut tmp = NamedTempFile::new_in(&dir)?;
-        tmp.write_all(&old)?;
-        tmp.as_file().sync_all()?;
-        tmp.persist_noclobber(&backup)?;
-    }
-    if std::fs::read(&backup)? != old {
-        return Err("backup verification failed".into());
-    }
+    write_backup(&backup, &old)?;
     Ok(backup)
+}
+
+fn write_backup(backup: &Path, old: &[u8]) -> HostResult<()> {
+    if !backup.try_exists()? {
+        let mut tmp = NamedTempFile::new_in(backup.parent().ok_or("missing backup directory")?)?;
+        tmp.write_all(old)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist_noclobber(backup)?;
+    }
+    // A symlink can point to the temporary download that disappears after the swap.
+    let meta = backup.symlink_metadata()?;
+    if !meta.is_file() || meta.len() != old.len() as u64 || std::fs::read(backup)? != old {
+        return Err(format!("backup verification failed at {}", backup.display()).into());
+    }
+    Ok(())
 }
 
 /// Mirror of the module's rule, so a protected file is refused before it is downloaded.
@@ -361,6 +368,28 @@ pub fn replace(local: &Path, remote: &str) -> HostResult<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_collision_preserves_existing_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("backup.bin");
+        write_backup(&path, b"original").unwrap();
+        write_backup(&path, b"original").unwrap();
+        assert!(write_backup(&path, b"conflict").is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"original");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_cannot_be_a_link_to_the_temporary_download() {
+        let current = NamedTempFile::new().unwrap();
+        std::fs::write(current.path(), b"original").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("backup.bin");
+        std::os::unix::fs::symlink(current.path(), &path).unwrap();
+        assert!(write_backup(&path, b"original").is_err());
+        assert_eq!(std::fs::read_link(path).unwrap(), current.path());
+    }
 
     #[test]
     fn rejects_bad_sd_paths_before_opening_usb() {
