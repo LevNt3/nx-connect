@@ -356,6 +356,8 @@ struct CopyArgs {
     local: String,
     /// Absolute SD path, for example /switch/test.bin.
     remote: String,
+    /// Optional transfer speed limit, for example "500K" or "5M".
+    limit_rate: Option<String>,
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -368,6 +370,8 @@ struct ReplaceArgs {
     expected_sha256: Option<String>,
     /// Optional SD card path to keep the old file as a backup (refuses if already taken).
     sd_backup: Option<String>,
+    /// Optional transfer speed limit, for example "500K" or "5M".
+    limit_rate: Option<String>,
     /// Must be true to overwrite the SD file.
     confirm: bool,
 }
@@ -388,6 +392,8 @@ struct ReplaceItemArgs {
 struct ReplaceSetArgs {
     /// 1..=8 files to stage, verify, and swap together in one Switch commit.
     items: Vec<ReplaceItemArgs>,
+    /// Optional transfer speed limit, for example "500K" or "5M".
+    limit_rate: Option<String>,
     /// Must be true to overwrite the SD files.
     confirm: bool,
 }
@@ -414,7 +420,12 @@ fn inside(root: &Path, local: &str, exists: bool) -> HostResult<PathBuf> {
 
 async fn copy_tool(args: CopyArgs, upload: bool) -> Result<String, String> {
     tokio::task::spawn_blocking(move || -> HostResult<Value> {
-        files::transfer(upload, &shared_path(&args.local, upload)?, &args.remote)
+        let limit_rate = args.limit_rate.as_deref().map(files::parse_rate).transpose()?;
+        let policy = files::WritePolicy {
+            limit_rate,
+            allow_dir: None,
+        };
+        files::transfer_with(upload, &shared_path(&args.local, upload)?, &args.remote, &policy)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -688,12 +699,20 @@ impl Server {
             return Err("replacement requires confirm=true".into());
         }
         tokio::task::spawn_blocking(move || -> HostResult<Value> {
-            files::replace_with(&files::ReplaceSpec {
-                local: shared_path(&args.local, true)?,
-                remote: args.remote,
-                expected_sha256: args.expected_sha256,
-                sd_backup: args.sd_backup,
-            })
+            let limit_rate = args.limit_rate.as_deref().map(files::parse_rate).transpose()?;
+            let policy = files::WritePolicy {
+                limit_rate,
+                allow_dir: None,
+            };
+            files::replace_with_policy(
+                &files::ReplaceSpec {
+                    local: shared_path(&args.local, true)?,
+                    remote: args.remote,
+                    expected_sha256: args.expected_sha256,
+                    sd_backup: args.sd_backup,
+                },
+                &policy,
+            )
         })
         .await
         .map_err(|e| e.to_string())?
@@ -712,6 +731,11 @@ impl Server {
             return Err("replacement requires confirm=true".into());
         }
         tokio::task::spawn_blocking(move || -> HostResult<Value> {
+            let limit_rate = args.limit_rate.as_deref().map(files::parse_rate).transpose()?;
+            let policy = files::WritePolicy {
+                limit_rate,
+                allow_dir: None,
+            };
             let specs: Vec<_> = args
                 .items
                 .into_iter()
@@ -724,7 +748,7 @@ impl Server {
                     })
                 })
                 .collect::<HostResult<_>>()?;
-            files::replace_set(&specs)
+            files::replace_set_with_policy(&specs, &policy)
         })
         .await
         .map_err(|e| e.to_string())?
@@ -766,15 +790,16 @@ Console
 Files on the SD card (/SD is a path such as /switch/test.bin)
   ls [/SD]                                 list a folder
   hash [--timeout SEC] /SD                 compute SHA-256 of an existing SD file on the Switch
-  push LOCAL /SD                           copy a file to the Switch (verifies transfer stream)
-  pull /SD LOCAL                           copy a file from the Switch
-  replace --yes [--expect-sha256 HEX] [--sd-backup /SD] LOCAL /SD
+  push [--limit-rate RATE] [--allow-dir /DIR] LOCAL /SD
+                                           copy a file to the Switch (verifies transfer stream)
+  pull [--limit-rate RATE] /SD LOCAL       copy a file from the Switch
+  replace --yes [--expect-sha256 HEX] [--sd-backup /SD] [--limit-rate RATE] [--allow-dir /DIR] LOCAL /SD
                                            overwrite a file, keeping a backup
-  replace-set --yes --file LOCAL /SD [--expect-sha256 HEX] [--sd-backup /SD] ...
+  replace-set --yes [--limit-rate RATE] [--allow-dir /DIR] --file LOCAL /SD [--expect-sha256 HEX] [--sd-backup /SD] ...
                                            stage and swap 1..=8 files as one set
-  mkdir /SD                                create a folder
-  mv /FROM /TO                             move or rename
-  rm --yes /SD                             delete a file or empty folder
+  mkdir [--allow-dir /DIR] /SD             create a folder
+  mv [--allow-dir /DIR] /FROM /TO          move or rename
+  rm --yes [--allow-dir /DIR] /SD          delete a file or empty folder
 
 Games
   titles                                   list installed titles
@@ -1020,32 +1045,84 @@ async fn run() -> HostResult<()> {
             }
             println!("{}", with_cmd_context("hash", Some(path), files::hash(path, Duration::from_secs(secs)))?)
         }
-        [cmd, path] if cmd == "mkdir" => println!("{}", with_cmd_context("mkdir", Some(path), files::manage(Action::Mkdir, path, None))?),
-        [cmd, path, dest] if cmd == "mv" => {
+        [cmd, rest @ ..] if cmd == "mkdir" => {
+            let (policy, pos) = extract_policy_flags(rest, false, true)?;
+            reject_unknown_flags(&pos, "mkdir")?;
+            let [path] = pos.as_slice() else {
+                return Err(NxError::usage("usage: nx-connect mkdir [--allow-dir /DIR] /SD"));
+            };
+            println!(
+                "{}",
+                with_cmd_context("mkdir", Some(path), files::manage_with(Action::Mkdir, path, None, policy.allow_dir.as_deref()))?
+            )
+        }
+        [cmd, rest @ ..] if cmd == "mv" => {
+            let (policy, pos) = extract_policy_flags(rest, false, true)?;
+            reject_unknown_flags(&pos, "mv")?;
+            let [path, dest] = pos.as_slice() else {
+                return Err(NxError::usage("usage: nx-connect mv [--allow-dir /DIR] /FROM /TO"));
+            };
             let label = format!("{path} -> {dest}");
-            println!("{}", with_cmd_context("mv", Some(&label), files::manage(Action::Move, path, Some(dest)))?)
+            println!(
+                "{}",
+                with_cmd_context("mv", Some(&label), files::manage_with(Action::Move, path, Some(dest), policy.allow_dir.as_deref()))?
+            )
         }
-        [cmd, flag, path] if cmd == "rm" && flag == "--yes" => {
-            println!("{}", with_cmd_context("rm", Some(path), files::manage(Action::Remove, path, None))?)
+        [cmd, rest @ ..] if cmd == "rm" => {
+            let (policy, rem) = extract_policy_flags(rest, false, true)?;
+            let (yes, pos) = extract_yes(&rem);
+            reject_unknown_flags(&pos, "rm")?;
+            if !yes {
+                return Err(NxError::refused("rm requires --yes"));
+            }
+            let [path] = pos.as_slice() else {
+                return Err(NxError::usage("usage: nx-connect rm --yes [--allow-dir /DIR] /SD"));
+            };
+            println!(
+                "{}",
+                with_cmd_context("rm", Some(path), files::manage_with(Action::Remove, path, None, policy.allow_dir.as_deref()))?
+            )
         }
-        [cmd, local, remote] if cmd == "push" => {
+        [cmd, rest @ ..] if cmd == "push" => {
+            let (policy, pos) = extract_policy_flags(rest, true, true)?;
+            reject_unknown_flags(&pos, "push")?;
+            let [local, remote] = pos.as_slice() else {
+                return Err(NxError::usage("usage: nx-connect push [--limit-rate RATE] [--allow-dir /DIR] LOCAL /SD"));
+            };
             let label = format!("{local} -> {remote}");
-            println!("{}", with_cmd_context("push", Some(&label), files::transfer(true, local.as_ref(), remote))?)
+            println!(
+                "{}",
+                with_cmd_context("push", Some(&label), files::transfer_with(true, local.as_ref(), remote, &policy))?
+            )
         }
         [cmd, rest @ ..] if cmd == "replace" => {
-            let spec = parse_replace_args(rest)?;
+            let (spec, policy) = parse_replace_args(rest)?;
             let remote = spec.remote.clone();
-            println!("{}", with_cmd_context("replace", Some(&remote), files::replace_with(&spec))?)
+            println!(
+                "{}",
+                with_cmd_context("replace", Some(&remote), files::replace_with_policy(&spec, &policy))?
+            )
         }
         [cmd, rest @ ..] if cmd == "replace-set" => {
-            let specs = parse_replace_set_args(rest)?;
+            let (specs, policy) = parse_replace_set_args(rest)?;
             let targets: Vec<_> = specs.iter().map(|s| s.remote.as_str()).collect();
             let label = targets.join(",");
-            println!("{}", with_cmd_context("replace-set", Some(&label), files::replace_set(&specs))?)
+            println!(
+                "{}",
+                with_cmd_context("replace-set", Some(&label), files::replace_set_with_policy(&specs, &policy))?
+            )
         }
-        [cmd, remote, local] if cmd == "pull" => {
+        [cmd, rest @ ..] if cmd == "pull" => {
+            let (policy, pos) = extract_policy_flags(rest, true, false)?;
+            reject_unknown_flags(&pos, "pull")?;
+            let [remote, local] = pos.as_slice() else {
+                return Err(NxError::usage("usage: nx-connect pull [--limit-rate RATE] /SD LOCAL"));
+            };
             let label = format!("{remote} -> {local}");
-            println!("{}", with_cmd_context("pull", Some(&label), files::transfer(false, local.as_ref(), remote))?)
+            println!(
+                "{}",
+                with_cmd_context("pull", Some(&label), files::transfer_with(false, local.as_ref(), remote, &policy))?
+            )
         }
         [cmd] if cmd == "status" => println!("{}", with_cmd_context("status", None, status())?),
         [cmd] if cmd == "watch" => loop {
@@ -1067,7 +1144,55 @@ async fn run() -> HostResult<()> {
     Ok(())
 }
 
-fn parse_replace_args(args: &[String]) -> HostResult<files::ReplaceSpec> {
+fn reject_unknown_flags(pos: &[String], cmd: &str) -> HostResult<()> {
+    if let Some(bad) = pos.iter().find(|s| s.starts_with("--")) {
+        return Err(NxError::usage(format!("unknown option for {cmd}: {bad}")));
+    }
+    Ok(())
+}
+
+fn extract_policy_flags(
+    args: &[String],
+    allow_rate: bool,
+    allow_dir_flag: bool,
+) -> HostResult<(files::WritePolicy, Vec<String>)> {
+    let mut policy = files::WritePolicy::default();
+    let mut rest = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--limit-rate" if allow_rate => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| NxError::usage("missing value for --limit-rate"))?;
+                policy.limit_rate = Some(files::parse_rate(v)?);
+            }
+            "--allow-dir" if allow_dir_flag => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| NxError::usage("missing value for --allow-dir"))?;
+                policy.allow_dir = Some(v.clone());
+            }
+            _ => rest.push(args[i].clone()),
+        }
+        i += 1;
+    }
+    Ok((policy, rest))
+}
+
+fn extract_yes(args: &[String]) -> (bool, Vec<String>) {
+    let mut yes = false;
+    let mut pos = Vec::new();
+    for a in args {
+        if a == "--yes" {
+            yes = true;
+        } else {
+            pos.push(a.clone());
+        }
+    }
+    (yes, pos)
+}
+
+fn parse_replace_args(args: &[String]) -> HostResult<(files::ReplaceSpec, files::WritePolicy)> {
+    let (policy, args) = extract_policy_flags(args, true, true)?;
     let mut yes = false;
     let mut expected_sha256 = None;
     let mut sd_backup = None;
@@ -1078,13 +1203,13 @@ fn parse_replace_args(args: &[String]) -> HostResult<files::ReplaceSpec> {
             "--yes" => yes = true,
             "--expect-sha256" => {
                 i += 1;
-                expected_sha256 = Some(args.get(i).ok_or("missing value for --expect-sha256")?.clone());
+                expected_sha256 = Some(args.get(i).ok_or_else(|| NxError::usage("missing value for --expect-sha256"))?.clone());
             }
             "--sd-backup" => {
                 i += 1;
-                sd_backup = Some(args.get(i).ok_or("missing value for --sd-backup")?.clone());
+                sd_backup = Some(args.get(i).ok_or_else(|| NxError::usage("missing value for --sd-backup"))?.clone());
             }
-            s if s.starts_with('-') => return Err(format!("unknown option for replace: {s}").into()),
+            s if s.starts_with('-') => return Err(NxError::usage(format!("unknown option for replace: {s}"))),
             _ => pos.push(args[i].clone()),
         }
         i += 1;
@@ -1093,17 +1218,21 @@ fn parse_replace_args(args: &[String]) -> HostResult<files::ReplaceSpec> {
         return Err(NxError::refused("replace requires --yes"));
     }
     if pos.len() != 2 {
-        return Err(NxError::usage("usage: nx-connect replace --yes [--expect-sha256 HEX] [--sd-backup /SD] LOCAL /SD"));
+        return Err(NxError::usage("usage: nx-connect replace --yes [--expect-sha256 HEX] [--sd-backup /SD] [--limit-rate RATE] [--allow-dir /DIR] LOCAL /SD"));
     }
-    Ok(files::ReplaceSpec {
-        local: PathBuf::from(&pos[0]),
-        remote: pos[1].clone(),
-        expected_sha256,
-        sd_backup,
-    })
+    Ok((
+        files::ReplaceSpec {
+            local: PathBuf::from(&pos[0]),
+            remote: pos[1].clone(),
+            expected_sha256,
+            sd_backup,
+        },
+        policy,
+    ))
 }
 
-fn parse_replace_set_args(args: &[String]) -> HostResult<Vec<files::ReplaceSpec>> {
+fn parse_replace_set_args(args: &[String]) -> HostResult<(Vec<files::ReplaceSpec>, files::WritePolicy)> {
+    let (policy, args) = extract_policy_flags(args, true, true)?;
     let mut yes = false;
     let mut specs: Vec<files::ReplaceSpec> = Vec::new();
     let mut i = 0;
@@ -1111,8 +1240,8 @@ fn parse_replace_set_args(args: &[String]) -> HostResult<Vec<files::ReplaceSpec>
         match args[i].as_str() {
             "--yes" => yes = true,
             "--file" => {
-                let local = args.get(i + 1).ok_or("missing LOCAL for --file")?;
-                let remote = args.get(i + 2).ok_or("missing /SD for --file")?;
+                let local = args.get(i + 1).ok_or_else(|| NxError::usage("missing LOCAL for --file"))?;
+                let remote = args.get(i + 2).ok_or_else(|| NxError::usage("missing /SD for --file"))?;
                 specs.push(files::ReplaceSpec {
                     local: PathBuf::from(local),
                     remote: remote.clone(),
@@ -1123,17 +1252,17 @@ fn parse_replace_set_args(args: &[String]) -> HostResult<Vec<files::ReplaceSpec>
             }
             "--expect-sha256" => {
                 i += 1;
-                let val = args.get(i).ok_or("missing value for --expect-sha256")?.clone();
-                let cur = specs.last_mut().ok_or("--expect-sha256 must follow --file LOCAL /SD")?;
+                let val = args.get(i).ok_or_else(|| NxError::usage("missing value for --expect-sha256"))?.clone();
+                let cur = specs.last_mut().ok_or_else(|| NxError::usage("--expect-sha256 must follow --file LOCAL /SD"))?;
                 cur.expected_sha256 = Some(val);
             }
             "--sd-backup" => {
                 i += 1;
-                let val = args.get(i).ok_or("missing value for --sd-backup")?.clone();
-                let cur = specs.last_mut().ok_or("--sd-backup must follow --file LOCAL /SD")?;
+                let val = args.get(i).ok_or_else(|| NxError::usage("missing value for --sd-backup"))?.clone();
+                let cur = specs.last_mut().ok_or_else(|| NxError::usage("--sd-backup must follow --file LOCAL /SD"))?;
                 cur.sd_backup = Some(val);
             }
-            other => return Err(format!("unexpected argument for replace-set: {other}").into()),
+            other => return Err(NxError::usage(format!("unexpected argument for replace-set: {other}"))),
         }
         i += 1;
     }
@@ -1143,7 +1272,7 @@ fn parse_replace_set_args(args: &[String]) -> HostResult<Vec<files::ReplaceSpec>
     if specs.is_empty() {
         return Err(NxError::usage("replace-set requires at least one --file LOCAL /SD"));
     }
-    Ok(specs)
+    Ok((specs, policy))
 }
 
 #[cfg(test)]
@@ -1219,8 +1348,12 @@ mod tests {
     #[test]
     fn parses_replace_and_replace_set_cli_args() {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        let one = parse_replace_args(&s(&[
+        let (one, pol) = parse_replace_args(&s(&[
             "--yes",
+            "--limit-rate",
+            "500K",
+            "--allow-dir",
+            "/switch",
             "--expect-sha256",
             &"a".repeat(64),
             "--sd-backup",
@@ -1232,10 +1365,14 @@ mod tests {
         assert_eq!(one.local, PathBuf::from("local.bin"));
         assert_eq!(one.remote, "/switch/a.bin");
         assert_eq!(one.sd_backup.as_deref(), Some("/switch/a.bak"));
+        assert_eq!(pol.limit_rate, Some(500 * 1024));
+        assert_eq!(pol.allow_dir.as_deref(), Some("/switch"));
         assert!(parse_replace_args(&s(&["local.bin", "/switch/a.bin"])).is_err());
 
-        let set = parse_replace_set_args(&s(&[
+        let (set, set_pol) = parse_replace_set_args(&s(&[
             "--yes",
+            "--limit-rate",
+            "2M",
             "--file",
             "lib.so",
             "/switch/peak/libil2cpp.so",
@@ -1251,6 +1388,7 @@ mod tests {
         assert_eq!(set.len(), 2);
         assert_eq!(set[0].sd_backup.as_deref(), Some("/switch/peak/libil2cpp.so.bak"));
         assert_eq!(set[1].sd_backup, None);
+        assert_eq!(set_pol.limit_rate, Some(2 * 1024 * 1024));
         assert!(parse_replace_set_args(&s(&["--yes"])).is_err());
     }
 

@@ -21,6 +21,125 @@ const HASH: u8 = 27;
 const SYS_INFO: u8 = 28;
 const REPLACE_SET: u8 = 29;
 pub(crate) const DEFAULT_HASH_TIMEOUT: Duration = Duration::from_secs(120);
+const PACED_SUBCHUNK: usize = 16 * 1024; // Exact multiple of USB 2/3 max packet size (512/1024).
+
+#[derive(Clone, Default, Debug)]
+pub struct WritePolicy {
+    pub limit_rate: Option<u64>,
+    pub allow_dir: Option<String>,
+}
+
+pub fn parse_rate(spec: &str) -> HostResult<u64> {
+    let s = spec.trim();
+    if s.is_empty() {
+        return Err(NxError::usage("rate limit cannot be empty"));
+    }
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (num_s, unit) = s.split_at(split);
+    if num_s.is_empty() {
+        return Err(NxError::usage(format!("invalid rate limit {spec:?}")));
+    }
+    let num: u64 = num_s
+        .parse()
+        .map_err(|_| NxError::usage(format!("invalid rate limit {spec:?}")))?;
+    let mult: u64 = match unit.to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => 1024,
+        "m" | "mb" | "mib" => 1024 * 1024,
+        "g" | "gb" | "gib" => 1024 * 1024 * 1024,
+        _ => return Err(NxError::usage(format!("unknown rate limit unit in {spec:?}"))),
+    };
+    let rate = num
+        .checked_mul(mult)
+        .filter(|&v| v > 0)
+        .ok_or_else(|| NxError::usage(format!("rate limit out of range: {spec:?}")))?;
+    Ok(rate)
+}
+
+fn effective_rate(cli_rate: Option<u64>) -> HostResult<Option<u64>> {
+    let env_rate = match std::env::var("NX_LIMIT_RATE") {
+        Ok(v) if !v.trim().is_empty() => Some(parse_rate(&v)?),
+        _ => None,
+    };
+    Ok(match (env_rate, cli_rate) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    })
+}
+
+struct RateLimiter {
+    start: Instant,
+    bytes: u64,
+    rate: u64,
+}
+
+impl RateLimiter {
+    fn new(rate: u64) -> Self {
+        Self {
+            start: Instant::now(),
+            bytes: 0,
+            rate,
+        }
+    }
+    fn delay_for(&mut self, added: u64, elapsed: Duration) -> Duration {
+        self.bytes = self.bytes.saturating_add(added);
+        let target = Duration::from_secs_f64(self.bytes as f64 / self.rate as f64);
+        target.saturating_sub(elapsed)
+    }
+    fn pace(&mut self, added: u64) {
+        let wait = self.delay_for(added, self.start.elapsed());
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
+    }
+}
+
+fn has_short_name(path: &str) -> bool {
+    path[1..].split('/').any(|seg| {
+        seg.split_once('~')
+            .is_some_and(|(_, n)| n.starts_with(|c: char| c.is_ascii_digit()))
+    })
+}
+
+fn check_under_dir(path: &str, raw_root: &str, allow_exact: bool) -> HostResult<()> {
+    let root = raw_root.strip_suffix('/').unwrap_or(raw_root);
+    if validate_path(root).is_err() || has_short_name(root) {
+        return Err(NxError::refused(format!(
+            "invalid allowed write folder {raw_root:?}"
+        )));
+    }
+    if validate_path(path).is_err() || has_short_name(path) {
+        return Err(NxError::refused(format!(
+            "SD path {path} is not allowed under write restriction {root}"
+        )));
+    }
+    let p = path.to_ascii_lowercase();
+    let r = root.to_ascii_lowercase();
+    let ok = p.starts_with(&format!("{r}/")) || (allow_exact && p == r);
+    if !ok {
+        return Err(NxError::refused(format!(
+            "SD path {path} is outside allowed write folder {root}"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_write_allowed(
+    path: &str,
+    allow_exact: bool,
+    cli_allow: Option<&str>,
+) -> HostResult<()> {
+    if let Ok(env_root) = std::env::var("NX_ALLOW_DIR") {
+        if !env_root.trim().is_empty() {
+            check_under_dir(path, env_root.trim(), allow_exact)?;
+        }
+    }
+    if let Some(root) = cli_allow {
+        check_under_dir(path, root.trim(), allow_exact)?;
+    }
+    Ok(())
+}
 
 pub(crate) fn build_control(buf: &mut Vec<u8>, id: &[u8; 8], size: u64, op: u8, data: &[u8]) {
     buf.clear();
@@ -83,6 +202,7 @@ pub(crate) struct Transfer {
     id: [u8; 8],
     packet: Vec<u8>,
     reply: [u8; CONTROL_SIZE],
+    rate_limit: Option<u64>,
 }
 
 impl Transfer {
@@ -101,7 +221,12 @@ impl Transfer {
             id,
             packet: Vec::with_capacity(1024),
             reply: [0; CONTROL_SIZE],
+            rate_limit: None,
         })
+    }
+
+    pub(crate) fn set_rate_limit(&mut self, rate: Option<u64>) {
+        self.rate_limit = rate;
     }
 
     pub(crate) fn control(&mut self, op: u8, size: u64, data: &[u8]) -> HostResult<&[u8]> {
@@ -148,14 +273,29 @@ impl Transfer {
         let mut sha = Sha256::new();
         let mut buffer = vec![0; STREAM_CHUNK];
         let mut offset = 0u64;
+        let mut limiter = self.rate_limit.map(RateLimiter::new);
+        let sub_step = match self.rate_limit {
+            Some(bps) if bps < 512 * 1024 => PACED_SUBCHUNK,
+            _ => STREAM_CHUNK,
+        };
         while offset < size {
             let n = (size - offset).min(STREAM_CHUNK as u64) as usize;
             let block = &mut buffer[..n];
             if upload {
                 file.read_exact(block)?;
-                self.usb.send(block, TIMEOUT)?;
+                for part in block.chunks(sub_step) {
+                    self.usb.send(part, TIMEOUT)?;
+                    if let Some(ref mut lim) = limiter {
+                        lim.pace(part.len() as u64);
+                    }
+                }
             } else {
-                self.usb.recv_exact(block, TIMEOUT)?;
+                for part in block.chunks_mut(sub_step) {
+                    self.usb.recv_exact(part, TIMEOUT)?;
+                    if let Some(ref mut lim) = limiter {
+                        lim.pace(part.len() as u64);
+                    }
+                }
                 file.write_all(block)?;
             }
             sha.update(&*block);
@@ -211,8 +351,28 @@ fn parse_page(mut body: &[u8], entries: &mut Vec<Value>) -> HostResult<()> {
 }
 
 pub fn manage(action: Action, path: &str, dest: Option<&str>) -> HostResult<Value> {
+    manage_with(action, path, dest, None)
+}
+
+pub fn manage_with(
+    action: Action,
+    path: &str,
+    dest: Option<&str>,
+    allow_dir: Option<&str>,
+) -> HostResult<Value> {
     if !matches!(action, Action::List) || path != "/" {
         validate_path(path)?;
+    }
+    match action {
+        Action::List => {}
+        Action::Mkdir => check_write_allowed(path, true, allow_dir)?,
+        Action::Remove => check_write_allowed(path, false, allow_dir)?,
+        Action::Move => {
+            check_write_allowed(path, false, allow_dir)?;
+            let target = dest.ok_or("missing destination")?;
+            validate_path(target)?;
+            check_write_allowed(target, false, allow_dir)?;
+        }
     }
     let mut payload = path.as_bytes().to_vec();
     let mut split = 0;
@@ -246,7 +406,20 @@ fn validate_path(remote: &str) -> HostResult<()> {
 }
 
 pub fn transfer(upload: bool, local: &Path, remote: &str) -> HostResult<Value> {
+    transfer_with(upload, local, remote, &WritePolicy::default())
+}
+
+pub fn transfer_with(
+    upload: bool,
+    local: &Path,
+    remote: &str,
+    policy: &WritePolicy,
+) -> HostResult<Value> {
     validate_path(remote)?;
+    if upload {
+        check_write_allowed(remote, false, policy.allow_dir.as_deref())?;
+    }
+    let rate = effective_rate(policy.limit_rate)?;
     let mut tmp = None;
     let file = if upload {
         let f = File::open(local)?;
@@ -268,6 +441,7 @@ pub fn transfer(upload: bool, local: &Path, remote: &str) -> HostResult<Value> {
         return Err("exceeds FAT32 file size limit".into());
     }
     let mut tx = Transfer::open(false)?;
+    tx.set_rate_limit(rate);
     let result = tx.copy(remote, file, upload, size);
     if result.is_err() {
         let _ = tx.control(ABORT, 0, &[]);
@@ -755,9 +929,17 @@ fn replace_set_with<B: SetBackend>(
 }
 
 /// Replace 1..=8 existing SD files as one verified set committed in a single Switch request.
-pub fn replace_set(specs: &[ReplaceSpec]) -> HostResult<Value> {
+pub fn replace_set_with_policy(specs: &[ReplaceSpec], policy: &WritePolicy) -> HostResult<Value> {
     let expected = validate_set_specs(specs)?;
+    for spec in specs {
+        check_write_allowed(&spec.remote, false, policy.allow_dir.as_deref())?;
+        if let Some(ref bak) = spec.sd_backup {
+            check_write_allowed(bak, false, policy.allow_dir.as_deref())?;
+        }
+    }
+    let rate = effective_rate(policy.limit_rate)?;
     let mut tx = Transfer::open(true)?;
+    tx.set_rate_limit(rate);
     let status = tx.usb.status()?;
     if status["replace_set"] != true || status["file_hash"] != true {
         return Err("update NX Connect to a build with set replacement and file hashing first".into());
@@ -769,18 +951,21 @@ pub fn replace_set(specs: &[ReplaceSpec]) -> HostResult<Value> {
 
 /// Overwrite one existing SD file after backing it up, then read it back.
 pub fn replace(local: &Path, remote: &str) -> HostResult<Value> {
-    replace_with(&ReplaceSpec {
-        local: local.to_path_buf(),
-        remote: remote.to_string(),
-        expected_sha256: None,
-        sd_backup: None,
-    })
+    replace_with_policy(
+        &ReplaceSpec {
+            local: local.to_path_buf(),
+            remote: remote.to_string(),
+            expected_sha256: None,
+            sd_backup: None,
+        },
+        &WritePolicy::default(),
+    )
 }
 
-/// Overwrite one existing SD file with optional expected-hash guard and on-SD backup path.
-pub fn replace_with(spec: &ReplaceSpec) -> HostResult<Value> {
+/// Overwrite one existing SD file with optional expected-hash guard, on-SD backup, and write policy.
+pub fn replace_with_policy(spec: &ReplaceSpec, policy: &WritePolicy) -> HostResult<Value> {
     if spec.sd_backup.is_some() {
-        let mut set = replace_set(std::slice::from_ref(spec))?;
+        let mut set = replace_set_with_policy(std::slice::from_ref(spec), policy)?;
         let mut item = set["files"][0].take();
         item["state"] = json!("replaced");
         return Ok(item);
@@ -789,12 +974,15 @@ pub fn replace_with(spec: &ReplaceSpec) -> HostResult<Value> {
     if !replaceable(&spec.remote) {
         return Err(NxError::refused("protected SD path"));
     }
+    check_write_allowed(&spec.remote, false, policy.allow_dir.as_deref())?;
+    let rate = effective_rate(policy.limit_rate)?;
     let expected = match &spec.expected_sha256 {
         Some(h) => Some(validate_sha256_hex(h)?),
         None => None,
     };
     let (snapshot, new_len, _new_sha) = snapshot_local(&spec.local)?;
     let mut tx = Transfer::open(true)?;
+    tx.set_rate_limit(rate);
     let status = tx.usb.status()?;
     if status["file_replace"] != true {
         return Err("update NX Connect to a build with file replacement first".into());
@@ -1192,5 +1380,72 @@ mod tests {
         assert_eq!(sd.files["/switch/peak/code.apk"], b"new-apk");
         assert_eq!(sd.files["/switch/peak/libil2cpp.so.bak"], b"old-lib");
         assert_eq!(sd.files["/switch/peak/code.apk.bak"], b"old-apk");
+    }
+
+    #[test]
+    fn rate_limit_parsing_and_pacing_math() {
+        assert_eq!(parse_rate("500000").unwrap(), 500_000);
+        assert_eq!(parse_rate("300K").unwrap(), 300 * 1024);
+        assert_eq!(parse_rate("2m").unwrap(), 2 * 1024 * 1024);
+        assert_eq!(parse_rate("1MiB").unwrap(), 1024 * 1024);
+        assert!(parse_rate("0").is_err());
+        assert!(parse_rate("10X").is_err());
+        assert!(parse_rate("").is_err());
+
+        // 50 MiB at 10 MiB/s should take 5.0 seconds total.
+        let mut lim = RateLimiter::new(10 * 1024 * 1024);
+        let delay = lim.delay_for(50 * 1024 * 1024, Duration::from_secs(1));
+        assert!((delay.as_secs_f64() - 4.0).abs() < 0.01);
+
+        // Real short wall-clock check: 16 KiB at 256 KiB/s -> ~62.5 ms.
+        let mut real = RateLimiter::new(256 * 1024);
+        let t0 = Instant::now();
+        real.pace(16 * 1024);
+        assert!(t0.elapsed() >= Duration::from_millis(50));
+    }
+
+    #[test]
+    fn allow_dir_restricts_writes_and_blocks_traversal_and_short_names() {
+        // Inside allowed folder (case-insensitive for FAT32).
+        assert!(check_under_dir("/switch/peak/libil2cpp.so", "/switch/peak", false).is_ok());
+        assert!(check_under_dir("/SWITCH/PEAK/sub/a.bin", "/switch/peak/", false).is_ok());
+        assert!(check_under_dir("/switch/peak", "/switch/peak", true).is_ok());
+
+        // Outside, sibling prefix, traversal, exact folder delete/move, short names, invalid roots.
+        for bad in [
+            "/switch/peak",           // exact folder refused when allow_exact=false
+            "/switch/peak2/a.bin",    // sibling prefix must NOT match
+            "/switch/other/a.bin",
+            "/switch/peak/../other/a.bin",
+            "/switch/PEAK~1/a.bin",
+            "/atmosphere/package3",
+        ] {
+            let err = check_under_dir(bad, "/switch/peak", false).unwrap_err();
+            assert_eq!(crate::classify_error(&*err), crate::ExitKind::Refused, "{bad}");
+        }
+        assert!(check_under_dir("/switch/peak/a.bin", "/", false).is_err());
+        assert!(check_under_dir("/switch/peak/a.bin", "/switch/../peak", false).is_err());
+
+        // Built-in protected paths remain refused even if allow_dir points into /atmosphere.
+        let err = replace_with_policy(
+            &ReplaceSpec {
+                local: PathBuf::from("unused"),
+                remote: "/atmosphere/package3".into(),
+                expected_sha256: None,
+                sd_backup: None,
+            },
+            &WritePolicy {
+                limit_rate: None,
+                allow_dir: Some("/atmosphere".into()),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "protected SD path");
+
+        // mv refuses when either source or destination is outside allow_dir.
+        let err_mv = manage_with(Action::Move, "/switch/peak/a", Some("/switch/other/a"), Some("/switch/peak")).unwrap_err();
+        assert_eq!(crate::classify_error(&*err_mv), crate::ExitKind::Refused);
+        let err_rm = manage_with(Action::Remove, "/switch/peak", None, Some("/switch/peak")).unwrap_err();
+        assert_eq!(crate::classify_error(&*err_rm), crate::ExitKind::Refused);
     }
 }
