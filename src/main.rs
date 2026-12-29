@@ -268,7 +268,31 @@ struct ReplaceArgs {
     local: String,
     /// Existing SD file to overwrite, for example /switchroot/winx-iowa/bl33.bin.
     remote: String,
+    /// Optional expected SHA-256 hex digest of the current SD file. Refuses without changes if it differs.
+    expected_sha256: Option<String>,
+    /// Optional SD card path to keep the old file as a backup (refuses if already taken).
+    sd_backup: Option<String>,
     /// Must be true to overwrite the SD file.
+    confirm: bool,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct ReplaceItemArgs {
+    /// File relative to NX_FILES (defaults to ./nx-files).
+    local: String,
+    /// Existing SD file to overwrite.
+    remote: String,
+    /// Optional expected SHA-256 hex digest of the current SD file.
+    expected_sha256: Option<String>,
+    /// Optional SD card backup path (refuses if already taken).
+    sd_backup: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct ReplaceSetArgs {
+    /// 1..=8 files to stage, verify, and swap together in one Switch commit.
+    items: Vec<ReplaceItemArgs>,
+    /// Must be true to overwrite the SD files.
     confirm: bool,
 }
 
@@ -555,7 +579,7 @@ impl Server {
         copy_tool(args, true).await
     }
     #[tool(
-        description = "Overwrite one existing SD file. Saves a verified backup on the computer and reads the result back. Atmosphere, Hekate and Nintendo files are rejected."
+        description = "Overwrite one existing SD file. Optionally verify expected_sha256 first and keep an on-SD backup at sd_backup; otherwise saves a verified host backup and reads back. Atmosphere, Hekate and Nintendo files are rejected."
     )]
     async fn file_replace(
         &self,
@@ -565,7 +589,43 @@ impl Server {
             return Err("replacement requires confirm=true".into());
         }
         tokio::task::spawn_blocking(move || -> HostResult<Value> {
-            files::replace(&shared_path(&args.local, true)?, &args.remote)
+            files::replace_with(&files::ReplaceSpec {
+                local: shared_path(&args.local, true)?,
+                remote: args.remote,
+                expected_sha256: args.expected_sha256,
+                sd_backup: args.sd_backup,
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map(|v| v.to_string())
+        .map_err(|e| e.to_string())
+    }
+
+    #[tool(
+        description = "Stage, verify, and swap 1..=8 existing SD files together in a single Switch commit, with optional expected_sha256 checks and sd_backup paths. Rolls back the whole set on any rename error."
+    )]
+    async fn file_replace_set(
+        &self,
+        Parameters(args): Parameters<ReplaceSetArgs>,
+    ) -> Result<String, String> {
+        if !args.confirm {
+            return Err("replacement requires confirm=true".into());
+        }
+        tokio::task::spawn_blocking(move || -> HostResult<Value> {
+            let specs: Vec<_> = args
+                .items
+                .into_iter()
+                .map(|i| {
+                    Ok(files::ReplaceSpec {
+                        local: shared_path(&i.local, true)?,
+                        remote: i.remote,
+                        expected_sha256: i.expected_sha256,
+                        sd_backup: i.sd_backup,
+                    })
+                })
+                .collect::<HostResult<_>>()?;
+            files::replace_set(&specs)
         })
         .await
         .map_err(|e| e.to_string())?
@@ -608,7 +668,10 @@ Files on the SD card (/SD is a path such as /switch/test.bin)
   hash [--timeout SEC] /SD                 compute SHA-256 of an existing SD file on the Switch
   push LOCAL /SD                           copy a file to the Switch (verifies transfer stream)
   pull /SD LOCAL                           copy a file from the Switch
-  replace --yes LOCAL /SD                  overwrite a file, keeping a backup
+  replace --yes [--expect-sha256 HEX] [--sd-backup /SD] LOCAL /SD
+                                           overwrite a file, keeping a backup
+  replace-set --yes --file LOCAL /SD [--expect-sha256 HEX] [--sd-backup /SD] ...
+                                           stage and swap 1..=8 files as one set
   mkdir /SD                                create a folder
   mv /FROM /TO                             move or rename
   rm --yes /SD                             delete a file or empty folder
@@ -728,8 +791,13 @@ async fn run() -> HostResult<()> {
         [cmd, local, remote] if cmd == "push" => {
             println!("{}", files::transfer(true, local.as_ref(), remote)?)
         }
-        [cmd, yes, local, remote] if cmd == "replace" && yes == "--yes" => {
-            println!("{}", files::replace(local.as_ref(), remote)?)
+        [cmd, rest @ ..] if cmd == "replace" => {
+            let spec = parse_replace_args(rest)?;
+            println!("{}", files::replace_with(&spec)?)
+        }
+        [cmd, rest @ ..] if cmd == "replace-set" => {
+            let specs = parse_replace_set_args(rest)?;
+            println!("{}", files::replace_set(&specs)?)
         }
         [cmd, remote, local] if cmd == "pull" => {
             println!("{}", files::transfer(false, local.as_ref(), remote)?)
@@ -754,6 +822,85 @@ async fn run() -> HostResult<()> {
 {USAGE}").into()),
     }
     Ok(())
+}
+
+fn parse_replace_args(args: &[String]) -> HostResult<files::ReplaceSpec> {
+    let mut yes = false;
+    let mut expected_sha256 = None;
+    let mut sd_backup = None;
+    let mut pos = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--yes" => yes = true,
+            "--expect-sha256" => {
+                i += 1;
+                expected_sha256 = Some(args.get(i).ok_or("missing value for --expect-sha256")?.clone());
+            }
+            "--sd-backup" => {
+                i += 1;
+                sd_backup = Some(args.get(i).ok_or("missing value for --sd-backup")?.clone());
+            }
+            s if s.starts_with('-') => return Err(format!("unknown option for replace: {s}").into()),
+            _ => pos.push(args[i].clone()),
+        }
+        i += 1;
+    }
+    if !yes {
+        return Err("replace requires --yes".into());
+    }
+    if pos.len() != 2 {
+        return Err("usage: nx-connect replace --yes [--expect-sha256 HEX] [--sd-backup /SD] LOCAL /SD".into());
+    }
+    Ok(files::ReplaceSpec {
+        local: PathBuf::from(&pos[0]),
+        remote: pos[1].clone(),
+        expected_sha256,
+        sd_backup,
+    })
+}
+
+fn parse_replace_set_args(args: &[String]) -> HostResult<Vec<files::ReplaceSpec>> {
+    let mut yes = false;
+    let mut specs: Vec<files::ReplaceSpec> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--yes" => yes = true,
+            "--file" => {
+                let local = args.get(i + 1).ok_or("missing LOCAL for --file")?;
+                let remote = args.get(i + 2).ok_or("missing /SD for --file")?;
+                specs.push(files::ReplaceSpec {
+                    local: PathBuf::from(local),
+                    remote: remote.clone(),
+                    expected_sha256: None,
+                    sd_backup: None,
+                });
+                i += 2;
+            }
+            "--expect-sha256" => {
+                i += 1;
+                let val = args.get(i).ok_or("missing value for --expect-sha256")?.clone();
+                let cur = specs.last_mut().ok_or("--expect-sha256 must follow --file LOCAL /SD")?;
+                cur.expected_sha256 = Some(val);
+            }
+            "--sd-backup" => {
+                i += 1;
+                let val = args.get(i).ok_or("missing value for --sd-backup")?.clone();
+                let cur = specs.last_mut().ok_or("--sd-backup must follow --file LOCAL /SD")?;
+                cur.sd_backup = Some(val);
+            }
+            other => return Err(format!("unexpected argument for replace-set: {other}").into()),
+        }
+        i += 1;
+    }
+    if !yes {
+        return Err("replace-set requires --yes".into());
+    }
+    if specs.is_empty() {
+        return Err("replace-set requires at least one --file LOCAL /SD".into());
+    }
+    Ok(specs)
 }
 
 #[cfg(test)]
@@ -824,5 +971,43 @@ mod tests {
         assert!(decode(req, &reply, "usb", None).unwrap()["battery_percent"].is_null());
         reply[8] ^= 1;
         assert!(decode(req, &reply, "usb", None).is_err());
+    }
+
+    #[test]
+    fn parses_replace_and_replace_set_cli_args() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let one = parse_replace_args(&s(&[
+            "--yes",
+            "--expect-sha256",
+            &"a".repeat(64),
+            "--sd-backup",
+            "/switch/a.bak",
+            "local.bin",
+            "/switch/a.bin",
+        ]))
+        .unwrap();
+        assert_eq!(one.local, PathBuf::from("local.bin"));
+        assert_eq!(one.remote, "/switch/a.bin");
+        assert_eq!(one.sd_backup.as_deref(), Some("/switch/a.bak"));
+        assert!(parse_replace_args(&s(&["local.bin", "/switch/a.bin"])).is_err());
+
+        let set = parse_replace_set_args(&s(&[
+            "--yes",
+            "--file",
+            "lib.so",
+            "/switch/peak/libil2cpp.so",
+            "--expect-sha256",
+            &"b".repeat(64),
+            "--sd-backup",
+            "/switch/peak/libil2cpp.so.bak",
+            "--file",
+            "code.apk",
+            "/switch/peak/code.apk",
+        ]))
+        .unwrap();
+        assert_eq!(set.len(), 2);
+        assert_eq!(set[0].sd_backup.as_deref(), Some("/switch/peak/libil2cpp.so.bak"));
+        assert_eq!(set[1].sd_backup, None);
+        assert!(parse_replace_set_args(&s(&["--yes"])).is_err());
     }
 }

@@ -7,7 +7,7 @@
 #include <string.h>
 #include <strings.h>
 
-enum { PUT = 1, GET, FINISH = 5, ABORT = 6, LIST, NEXT, MKDIR, MOVE, REMOVE, REPLACE = 26, HASH = 27, SYS_INFO = 28 };
+enum { PUT = 1, GET, FINISH = 5, ABORT = 6, LIST, NEXT, MKDIR, MOVE, REMOVE, REPLACE = 26, HASH = 27, SYS_INFO = 28, REPLACE_SET = 29 };
 enum { INVALID = 0xff000001, EXISTS, MISMATCH, NO_SPACE, PROTECTED };
 #ifndef HASH_SLICE
 #define HASH_SLICE (16 * 1024 * 1024)
@@ -333,6 +333,107 @@ static void stream_download(void) {
     }
 }
 
+static Result next_cstr(const u8 *data, u32 len, u32 *pos, const char **out) {
+    if (*pos >= len) return INVALID;
+    const u8 *nul = memchr(data + *pos, 0, len - *pos);
+    if (!nul) return INVALID;
+    u32 slen = (u32)(nul - (data + *pos));
+    if (!valid_path(data + *pos, slen)) return INVALID;
+    *out = (const char *)(data + *pos);
+    *pos += slen + 1;
+    return 0;
+}
+
+static void fs_path(char dst[FS_MAX_PATH], const char *src) {
+    memset(dst, 0, FS_MAX_PATH);
+    size_t n = strlen(src);
+    if (n >= FS_MAX_PATH) n = FS_MAX_PATH - 1;
+    memcpy(dst, src, n);
+}
+
+static Result replace_set(const u8 *data, u32 len) {
+    if (len < 2) return INVALID;
+    u8 count = data[0], keep_mask = data[1];
+    if (count < 1 || count > 8 || (keep_mask & ~((1u << count) - 1))) return INVALID;
+    const char *paths[24];
+    u32 pos = 2;
+    for (u8 i = 0; i < count * 3; ++i) {
+        Result rc = next_cstr(data, len, &pos, &paths[i]);
+        if (R_FAILED(rc)) return rc;
+        if (!replaceable(paths[i])) return PROTECTED;
+        for (u8 j = 0; j < i; ++j) {
+            if (!strcasecmp(paths[i], paths[j])) return INVALID;
+        }
+    }
+    if (pos != len) return INVALID;
+
+    reset();
+    Result rc = mount_sd();
+    if (R_FAILED(rc)) return rc;
+
+    char a[FS_MAX_PATH], b[FS_MAX_PATH];
+    for (u8 i = 0; i < count; ++i) {
+        FsDirEntryType type;
+        fs_path(a, paths[i * 3]);
+        rc = fsFsGetEntryType(&tx.sd, a, &type);
+        if (R_FAILED(rc)) return rc;
+        if (type != FsDirEntryType_File) return INVALID;
+        fs_path(a, paths[i * 3 + 1]);
+        rc = fsFsGetEntryType(&tx.sd, a, &type);
+        if (R_FAILED(rc)) return rc;
+        if (type != FsDirEntryType_File) return INVALID;
+        fs_path(a, paths[i * 3 + 2]);
+        if (R_SUCCEEDED(fsFsGetEntryType(&tx.sd, a, &type))) return EXISTS;
+    }
+
+    // Phase 1: move every live file to its backup path.
+    for (u8 i = 0; i < count; ++i) {
+        fs_path(a, paths[i * 3]);
+        fs_path(b, paths[i * 3 + 2]);
+        rc = fsFsRenameFile(&tx.sd, a, b);
+        if (R_FAILED(rc)) {
+            for (u8 j = i; j > 0; --j) {
+                fs_path(a, paths[(j - 1) * 3 + 2]);
+                fs_path(b, paths[(j - 1) * 3]);
+                if (R_FAILED(fsFsRenameFile(&tx.sd, a, b)))
+                    return RESTORE_FAILED;
+            }
+            return rc;
+        }
+    }
+
+    // Phase 2: move every staged file into place; roll back the entire set on any error.
+    for (u8 i = 0; i < count; ++i) {
+        fs_path(a, paths[i * 3 + 1]);
+        fs_path(b, paths[i * 3]);
+        rc = fsFsRenameFile(&tx.sd, a, b);
+        if (R_FAILED(rc)) {
+            for (u8 j = i; j > 0; --j) {
+                fs_path(a, paths[(j - 1) * 3]);
+                fs_path(b, paths[(j - 1) * 3 + 1]);
+                if (R_FAILED(fsFsRenameFile(&tx.sd, a, b)))
+                    return RESTORE_FAILED;
+            }
+            for (u8 k = count; k > 0; --k) {
+                fs_path(a, paths[(k - 1) * 3 + 2]);
+                fs_path(b, paths[(k - 1) * 3]);
+                if (R_FAILED(fsFsRenameFile(&tx.sd, a, b)))
+                    return RESTORE_FAILED;
+            }
+            return rc;
+        }
+    }
+
+    // Phase 3: remove temporary backups that the caller did not ask to keep.
+    for (u8 i = 0; i < count; ++i) {
+        if (!(keep_mask & (1u << i))) {
+            fs_path(a, paths[i * 3 + 2]);
+            fsFsDeleteFile(&tx.sd, a);
+        }
+    }
+    return 0;
+}
+
 static Result process(u8 *p, u32 *out) {
     u64 id, size;
     u32 len;
@@ -429,6 +530,12 @@ static Result process(u8 *p, u32 *out) {
         }
         return 0;
     }
+    if (op == REPLACE_SET) {
+        if (size) return INVALID;
+        Result rc = replace_set(p + 32, len);
+        reset();
+        return rc;
+    }
     if (op >= LIST && op <= REMOVE) return manage(op, id, size, p, len, out);
     if (op == PUT || op == GET || op == REPLACE) {
         Result rc = begin(op, id, size, p + 32, len);
@@ -470,7 +577,8 @@ void file_handle(size_t n) {
     u32 len, out = 0;
     memcpy(&len, p + 24, 4);
     u8 op = p[28];
-    u32 max_len = op == MOVE ? 2 * FS_MAX_PATH : (op == INST_TICKET ? CONTROL_SIZE - 64 : FS_MAX_PATH);
+    u32 max_len = op == MOVE ? 2 * FS_MAX_PATH
+                  : (op == INST_TICKET || op == REPLACE_SET ? CONTROL_SIZE - 64 : FS_MAX_PATH);
     // One trailing byte forces a short USB packet on exact 64-byte boundaries.
     Result rc = len <= max_len && n == 32 + len + ((32 + len) % 64 == 0)
                 ? process(p, &out) : INVALID;

@@ -19,6 +19,7 @@ pub(crate) const ABORT: u8 = 6;
 const REPLACE: u8 = 26;
 const HASH: u8 = 27;
 const SYS_INFO: u8 = 28;
+const REPLACE_SET: u8 = 29;
 pub(crate) const DEFAULT_HASH_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub(crate) fn build_control(buf: &mut Vec<u8>, id: &[u8; 8], size: u64, op: u8, data: &[u8]) {
@@ -276,33 +277,92 @@ pub fn transfer(upload: bool, local: &Path, remote: &str) -> HostResult<Value> {
     result
 }
 
+fn sha256_file(path: &Path) -> HostResult<(u64, String)> {
+    let mut f = File::open(path)?;
+    let mut sha = Sha256::new();
+    let mut buf = [0u8; 65536];
+    let mut total = 0u64;
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        sha.update(&buf[..n]);
+        total += n as u64;
+    }
+    let hex: String = sha.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    Ok((total, hex))
+}
+
+fn snapshot_local(local: &Path) -> HostResult<(File, u64, String)> {
+    let meta = std::fs::metadata(local)?;
+    if !meta.is_file() || meta.len() > u32::MAX as u64 {
+        return Err("expected a regular file under 4 GiB".into());
+    }
+    let mut src = File::open(local)?;
+    let mut dst = tempfile::tempfile()?;
+    let mut sha = Sha256::new();
+    let mut buf = [0u8; 65536];
+    let mut total = 0u64;
+    loop {
+        let n = src.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > u32::MAX as u64 {
+            return Err("expected a regular file under 4 GiB".into());
+        }
+        dst.write_all(&buf[..n])?;
+        sha.update(&buf[..n]);
+    }
+    if total == 0 {
+        return Err("refusing to replace with an empty file".into());
+    }
+    dst.rewind()?;
+    let hex: String = sha.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    Ok((dst, total, hex))
+}
+
 /// Keep a verified copy of an SD file under its SHA-256 before it is overwritten.
-// shortcut: reads the whole file into memory, switch to streaming if large files need replacing.
 pub(crate) fn save_backup(current: &NamedTempFile, ext: &str) -> HostResult<PathBuf> {
-    let old = std::fs::read(current.path())?;
+    let (size, hash) = sha256_file(current.path())?;
     let dir = std::env::home_dir()
         .ok_or("no home directory for backups")?
         .join(".local/state/nx-connect/backups");
     std::fs::create_dir_all(&dir)?;
-    let hash: String = Sha256::digest(&old).iter().map(|b| format!("{b:02x}")).collect();
     let backup = dir.join(format!("{hash}.{ext}"));
-    write_backup(&backup, &old)?;
+    write_backup_from(current.path(), &backup, size, &hash)?;
     Ok(backup)
 }
 
-fn write_backup(backup: &Path, old: &[u8]) -> HostResult<()> {
+fn write_backup_from(src: &Path, backup: &Path, expected_len: u64, expected_hash: &str) -> HostResult<()> {
     if !backup.try_exists()? {
         let mut tmp = NamedTempFile::new_in(backup.parent().ok_or("missing backup directory")?)?;
-        tmp.write_all(old)?;
+        let mut reader = File::open(src)?;
+        std::io::copy(&mut reader, tmp.as_file_mut())?;
         tmp.as_file().sync_all()?;
         tmp.persist_noclobber(backup)?;
     }
     // A symlink can point to the temporary download that disappears after the swap.
     let meta = backup.symlink_metadata()?;
-    if !meta.is_file() || meta.len() != old.len() as u64 || std::fs::read(backup)? != old {
+    if !meta.is_file() || meta.len() != expected_len {
+        return Err(format!("backup verification failed at {}", backup.display()).into());
+    }
+    let (actual_len, actual_hash) = sha256_file(backup)?;
+    if actual_len != expected_len || actual_hash != expected_hash {
         return Err(format!("backup verification failed at {}", backup.display()).into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn write_backup(backup: &Path, old: &[u8]) -> HostResult<()> {
+    let mut tmp = NamedTempFile::new()?;
+    tmp.write_all(old)?;
+    tmp.as_file().flush()?;
+    let hash: String = Sha256::digest(old).iter().map(|b| format!("{b:02x}")).collect();
+    write_backup_from(tmp.path(), backup, old.len() as u64, &hash)
 }
 
 pub(crate) fn query_sys_info(usb: &Usb) -> HostResult<Option<Value>> {
@@ -419,54 +479,386 @@ fn replaceable(remote: &str) -> bool {
             .any(under)
 }
 
+#[derive(Clone, Debug)]
+pub struct ReplaceSpec {
+    pub local: PathBuf,
+    pub remote: String,
+    pub expected_sha256: Option<String>,
+    pub sd_backup: Option<String>,
+}
+
+pub fn validate_sha256_hex(s: &str) -> HostResult<String> {
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("expected SHA-256 must be 64 hex characters".into());
+    }
+    Ok(s.to_ascii_lowercase())
+}
+
+fn build_replace_set_payload(items: &[(&str, &str, &str, bool)]) -> HostResult<Vec<u8>> {
+    if items.is_empty() || items.len() > 8 {
+        return Err("replace-set requires between 1 and 8 files".into());
+    }
+    let mut keep_mask = 0u8;
+    let mut out = vec![items.len() as u8, 0];
+    for (i, &(live, staged, backup, keep)) in items.iter().enumerate() {
+        if keep {
+            keep_mask |= 1u8 << i;
+        }
+        for s in [live, staged, backup] {
+            out.extend_from_slice(s.as_bytes());
+            out.push(0);
+        }
+    }
+    out[1] = keep_mask;
+    if out.len() > CONTROL_SIZE - 64 {
+        return Err("replace-set paths exceed control packet limit".into());
+    }
+    Ok(out)
+}
+
+fn validate_set_specs(specs: &[ReplaceSpec]) -> HostResult<Vec<Option<String>>> {
+    if specs.is_empty() || specs.len() > 8 {
+        return Err("replace-set requires between 1 and 8 files".into());
+    }
+    let mut seen = Vec::with_capacity(specs.len() * 2);
+    let mut expected = Vec::with_capacity(specs.len());
+    for spec in specs {
+        validate_path(&spec.remote)?;
+        if !replaceable(&spec.remote) {
+            return Err("protected SD path".into());
+        }
+        let low = spec.remote.to_ascii_lowercase();
+        if seen.contains(&low) {
+            return Err(format!("duplicate SD path in replace-set: {}", spec.remote).into());
+        }
+        seen.push(low);
+        if let Some(ref bak) = spec.sd_backup {
+            validate_path(bak)?;
+            if !replaceable(bak) {
+                return Err("protected SD path".into());
+            }
+            let bak_low = bak.to_ascii_lowercase();
+            if seen.contains(&bak_low) {
+                return Err(format!("duplicate SD path in replace-set: {bak}").into());
+            }
+            seen.push(bak_low);
+        }
+        expected.push(match &spec.expected_sha256 {
+            Some(h) => Some(validate_sha256_hex(h)?),
+            None => None,
+        });
+    }
+    Ok(expected)
+}
+
+fn split_parent_name(path: &str) -> (&str, &str) {
+    match path.rsplit_once('/') {
+        Some(("", name)) => ("/", name),
+        Some((dir, name)) => (dir, name),
+        None => ("/", path),
+    }
+}
+
+trait SetBackend {
+    fn hash_sd(&mut self, remote: &str) -> HostResult<Value>;
+    fn sd_exists(&mut self, remote: &str) -> HostResult<bool>;
+    fn backup_to_host(&mut self, remote: &str) -> HostResult<PathBuf>;
+    fn upload_staged(&mut self, staged: &str, file: File, size: u64) -> HostResult<Value>;
+    fn remove_sd(&mut self, path: &str) -> HostResult<()>;
+    fn commit_set(&mut self, payload: &[u8]) -> HostResult<()>;
+}
+
+struct TransferSetBackend<'a>(&'a mut Transfer);
+
+impl SetBackend for TransferSetBackend<'_> {
+    fn hash_sd(&mut self, remote: &str) -> HostResult<Value> {
+        hash_on(self.0, remote, DEFAULT_HASH_TIMEOUT)
+    }
+    fn sd_exists(&mut self, remote: &str) -> HostResult<bool> {
+        let (dir, name) = split_parent_name(remote);
+        let entries = self.0.list_dir(dir)?;
+        Ok(entries.iter().any(|e| {
+            e["name"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        }))
+    }
+    fn backup_to_host(&mut self, remote: &str) -> HostResult<PathBuf> {
+        let current = NamedTempFile::new()?;
+        self.0.copy(remote, current.reopen()?, false, 0)?;
+        save_backup(&current, "bin")
+    }
+    fn upload_staged(&mut self, staged: &str, file: File, size: u64) -> HostResult<Value> {
+        let res = self.0.copy(staged, file, true, size);
+        if res.is_err() {
+            let _ = self.0.control(ABORT, 0, &[]);
+        }
+        res
+    }
+    fn remove_sd(&mut self, path: &str) -> HostResult<()> {
+        self.0.control(Action::Remove as u8, 0, path.as_bytes())?;
+        Ok(())
+    }
+    fn commit_set(&mut self, payload: &[u8]) -> HostResult<()> {
+        self.0.control(REPLACE_SET, 0, payload)?;
+        Ok(())
+    }
+}
+
+fn replace_set_with<B: SetBackend>(
+    backend: &mut B,
+    specs: &[ReplaceSpec],
+    expected: &[Option<String>],
+    tag: u64,
+) -> HostResult<Value> {
+    // Snapshot every local file before touching the Switch.
+    let mut snapshots = Vec::with_capacity(specs.len());
+    for spec in specs {
+        snapshots.push(snapshot_local(&spec.local)?);
+    }
+
+    // Pre-flight on SD: verify every target exists, matches expected_sha256, and backup name is free.
+    let mut prev_hashes = Vec::with_capacity(specs.len());
+    let mut host_backups: Vec<Option<PathBuf>> = Vec::with_capacity(specs.len());
+    for (spec, exp) in specs.iter().zip(expected.iter()) {
+        let cur = backend.hash_sd(&spec.remote)?;
+        let cur_hash = cur["sha256"].as_str().ok_or("missing SD hash")?.to_string();
+        if let Some(want) = exp {
+            if cur_hash != *want {
+                return Err(format!(
+                    "expected SHA-256 mismatch for {}: found {cur_hash}, expected {want}. No files were changed",
+                    spec.remote
+                )
+                .into());
+            }
+        }
+        if let Some(ref bak) = spec.sd_backup {
+            if backend.sd_exists(bak)? {
+                return Err(format!(
+                    "SD backup destination already exists: {bak}. No files were changed"
+                )
+                .into());
+            }
+            host_backups.push(None);
+        } else {
+            host_backups.push(Some(backend.backup_to_host(&spec.remote)?));
+        }
+        prev_hashes.push(cur_hash);
+    }
+
+    // Stage and read-back hash every new file at the SD root before touching any live file.
+    let mut staged_paths = Vec::with_capacity(specs.len());
+    let mut backup_paths = Vec::with_capacity(specs.len());
+    let mut sizes = Vec::with_capacity(specs.len());
+    let mut new_hashes = Vec::with_capacity(specs.len());
+    let cleanup_staged = |backend: &mut B, staged: &[String]| {
+        for p in staged {
+            let _ = backend.remove_sd(p);
+        }
+    };
+    for (i, ((spec, (file, size, sha)), _)) in specs.iter().zip(snapshots).zip(expected).enumerate() {
+        let staged = format!("/nx-connect-stage-{tag:016x}-{i}.part");
+        let backup = spec
+            .sd_backup
+            .clone()
+            .unwrap_or_else(|| format!("/nx-connect-old-{tag:016x}-{i}.old"));
+        if let Err(e) = backend.upload_staged(&staged, file, size) {
+            cleanup_staged(backend, &staged_paths);
+            return Err(format!("{e}. Staging failed; original files remain in place").into());
+        }
+        staged_paths.push(staged.clone());
+        match backend.hash_sd(&staged) {
+            Ok(v) if v["sha256"].as_str() == Some(sha.as_str()) => {}
+            Ok(_) => {
+                cleanup_staged(backend, &staged_paths);
+                return Err(format!(
+                    "staged read-back mismatch for {}. Original files remain in place",
+                    spec.remote
+                )
+                .into());
+            }
+            Err(e) => {
+                cleanup_staged(backend, &staged_paths);
+                return Err(format!("{e}. Staged verify failed; original files remain in place").into());
+            }
+        }
+        backup_paths.push(backup);
+        sizes.push(size);
+        new_hashes.push(sha);
+    }
+
+    let triples: Vec<(&str, &str, &str, bool)> = specs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            (
+                s.remote.as_str(),
+                staged_paths[i].as_str(),
+                backup_paths[i].as_str(),
+                s.sd_backup.is_some(),
+            )
+        })
+        .collect();
+    let payload = build_replace_set_payload(&triples)?;
+
+    if let Err(e) = backend.commit_set(&payload) {
+        let msg = e.to_string();
+        if msg.contains("restore failed") {
+            return Err(format!("{msg}. Check SD backups before booting").into());
+        }
+        let is_clean_rollback = msg.contains("already exists")
+            || msg.contains("protected")
+            || msg.contains("not found")
+            || msg.contains("Switch filesystem error")
+            || msg.contains("invalid SD path");
+        if is_clean_rollback {
+            cleanup_staged(backend, &staged_paths);
+            return Err(format!("{msg}. Swap rolled back; original files remain in place").into());
+        }
+        return Err(format!(
+            "{msg}. Swap outcome is unverified; inspect live files and staged/backup paths before retrying"
+        )
+        .into());
+    }
+
+    // Confirm every live file reads back with its expected new SHA-256.
+    let mut results = Vec::with_capacity(specs.len());
+    for (i, spec) in specs.iter().enumerate() {
+        let check = backend.hash_sd(&spec.remote).map_err(|e| {
+            format!("{e}. Swap committed but read-back verification failed for {}", spec.remote)
+        })?;
+        if check["sha256"].as_str() != Some(new_hashes[i].as_str()) {
+            return Err(format!("read-back mismatch after swap for {}", spec.remote).into());
+        }
+        let mut entry = json!({
+            "sd_path": spec.remote,
+            "bytes": sizes[i],
+            "sha256": new_hashes[i],
+            "previous_sha256": prev_hashes[i],
+            "verified_by": "sd_hash",
+        });
+        if let Some(ref bak) = spec.sd_backup {
+            entry["sd_backup"] = json!(bak);
+        }
+        if let Some(ref hbak) = host_backups[i] {
+            entry["backup"] = json!(hbak);
+        }
+        results.push(entry);
+    }
+
+    Ok(json!({
+        "state": "replaced",
+        "count": results.len(),
+        "files": results,
+    }))
+}
+
+/// Replace 1..=8 existing SD files as one verified set committed in a single Switch request.
+pub fn replace_set(specs: &[ReplaceSpec]) -> HostResult<Value> {
+    let expected = validate_set_specs(specs)?;
+    let mut tx = Transfer::open(true)?;
+    let status = tx.usb.status()?;
+    if status["replace_set"] != true || status["file_hash"] != true {
+        return Err("update NX Connect to a build with set replacement and file hashing first".into());
+    }
+    let tag = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
+    let mut backend = TransferSetBackend(&mut tx);
+    replace_set_with(&mut backend, specs, &expected, tag)
+}
+
 /// Overwrite one existing SD file after backing it up, then read it back.
 pub fn replace(local: &Path, remote: &str) -> HostResult<Value> {
-    validate_path(remote)?;
-    if !replaceable(remote) {
+    replace_with(&ReplaceSpec {
+        local: local.to_path_buf(),
+        remote: remote.to_string(),
+        expected_sha256: None,
+        sd_backup: None,
+    })
+}
+
+/// Overwrite one existing SD file with optional expected-hash guard and on-SD backup path.
+pub fn replace_with(spec: &ReplaceSpec) -> HostResult<Value> {
+    if spec.sd_backup.is_some() {
+        let mut set = replace_set(std::slice::from_ref(spec))?;
+        let mut item = set["files"][0].take();
+        item["state"] = json!("replaced");
+        return Ok(item);
+    }
+    validate_path(&spec.remote)?;
+    if !replaceable(&spec.remote) {
         return Err("protected SD path".into());
     }
-    let meta = std::fs::metadata(local)?;
-    if !meta.is_file() || meta.len() > u32::MAX as u64 {
-        return Err("expected a regular file under 4 GiB".into());
-    }
-    // Snapshot the source so a rebuild cannot change it mid-transfer.
-    let new = std::fs::read(local)?;
-    if new.is_empty() {
-        return Err("refusing to replace with an empty file".into());
-    }
+    let expected = match &spec.expected_sha256 {
+        Some(h) => Some(validate_sha256_hex(h)?),
+        None => None,
+    };
+    let (snapshot, new_len, _new_sha) = snapshot_local(&spec.local)?;
     let mut tx = Transfer::open(true)?;
-    if tx.usb.status()?["file_replace"] != true {
+    let status = tx.usb.status()?;
+    if status["file_replace"] != true {
         return Err("update NX Connect to a build with file replacement first".into());
     }
+    let has_hash = status["file_hash"] == true;
+    if let (Some(want), true) = (&expected, has_hash) {
+        let cur = hash_on(&mut tx, &spec.remote, DEFAULT_HASH_TIMEOUT)?;
+        if cur["sha256"].as_str() != Some(want.as_str()) {
+            return Err(format!(
+                "expected SHA-256 mismatch for {}: found {}, expected {want}. No files were changed",
+                spec.remote,
+                cur["sha256"].as_str().unwrap_or("unknown")
+            )
+            .into());
+        }
+    }
     let current = NamedTempFile::new()?;
-    let old = tx.copy(remote, current.reopen()?, false, 0)?;
+    let old = tx.copy(&spec.remote, current.reopen()?, false, 0)?;
+    if let Some(want) = &expected {
+        if old["sha256"].as_str() != Some(want.as_str()) {
+            return Err(format!(
+                "expected SHA-256 mismatch for {}: found {}, expected {want}. No files were changed",
+                spec.remote,
+                old["sha256"].as_str().unwrap_or("unknown")
+            )
+            .into());
+        }
+    }
     let backup = save_backup(&current, "bin")?;
-    let mut snapshot = tempfile::tempfile()?;
-    snapshot.write_all(&new)?;
-    snapshot.rewind()?;
     let swap = || -> HostResult<Value> {
-        let sent = match tx.stream(REPLACE, remote, snapshot, new.len() as u64) {
+        let sent = match tx.stream(REPLACE, &spec.remote, snapshot, new_len) {
             Ok(v) => v,
             Err(e) => {
                 let _ = tx.control(ABORT, 0, &[]);
                 return Err(e);
             }
         };
-        let check = NamedTempFile::new()?;
-        if tx.copy(remote, check.reopen()?, false, 0)?["sha256"] != sent["sha256"] {
-            return Err("read-back mismatch".into());
+        if has_hash {
+            if hash_on(&mut tx, &spec.remote, DEFAULT_HASH_TIMEOUT)?["sha256"] != sent["sha256"] {
+                return Err("read-back mismatch".into());
+            }
+        } else {
+            let check = NamedTempFile::new()?;
+            if tx.copy(&spec.remote, check.reopen()?, false, 0)?["sha256"] != sent["sha256"] {
+                return Err("read-back mismatch".into());
+            }
         }
         Ok(sent)
     };
     // From here a failure can leave either version on the SD card.
     let sent = swap().map_err(|e| {
         format!(
-            "{e}. {remote} is unverified, check it before booting. Original saved at {}",
+            "{e}. {} is unverified, check it before booting. Original saved at {}",
+            spec.remote,
             backup.display()
         )
     })?;
-    Ok(json!({"sd_path":remote,"bytes":new.len(),"sha256":sent["sha256"],
-        "previous_sha256":old["sha256"],"backup":backup}))
+    Ok(json!({
+        "sd_path": spec.remote,
+        "bytes": new_len,
+        "sha256": sent["sha256"],
+        "previous_sha256": old["sha256"],
+        "backup": backup,
+        "verified_by": if has_hash { "sd_hash" } else { "read_back" }
+    }))
 }
 
 #[cfg(test)]
@@ -653,5 +1045,152 @@ mod tests {
         assert_eq!(idle_info["running_title_id"], "none");
         assert_eq!(idle_info["home_ready"], false);
         assert!(decode_sys_info(&info[..24]).is_err());
+    }
+
+    #[test]
+    fn replace_set_checks_guards_staging_cleanup_and_rollback() {
+        use std::collections::BTreeMap;
+
+        struct FakeSd {
+            files: BTreeMap<String, Vec<u8>>,
+            fail_upload_on: Option<usize>,
+            uploads: usize,
+            fail_commit: Option<&'static str>,
+        }
+        impl FakeSd {
+            fn hex(data: &[u8]) -> String {
+                Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+            }
+        }
+        impl SetBackend for FakeSd {
+            fn hash_sd(&mut self, remote: &str) -> HostResult<Value> {
+                let data = self.files.get(remote).ok_or("SD path not found")?;
+                Ok(json!({"sd_path": remote, "bytes": data.len(), "sha256": Self::hex(data)}))
+            }
+            fn sd_exists(&mut self, remote: &str) -> HostResult<bool> {
+                Ok(self.files.keys().any(|k| k.eq_ignore_ascii_case(remote)))
+            }
+            fn backup_to_host(&mut self, remote: &str) -> HostResult<PathBuf> {
+                Ok(PathBuf::from(format!("/tmp/fake-backup-{}", remote.trim_start_matches('/'))))
+            }
+            fn upload_staged(&mut self, staged: &str, mut file: File, _size: u64) -> HostResult<Value> {
+                self.uploads += 1;
+                if self.fail_upload_on == Some(self.uploads) {
+                    return Err("No such device (it may have been disconnected)".into());
+                }
+                let mut data = Vec::new();
+                file.read_to_end(&mut data)?;
+                let h = Self::hex(&data);
+                self.files.insert(staged.to_string(), data.clone());
+                Ok(json!({"sd_path": staged, "bytes": data.len(), "sha256": h}))
+            }
+            fn remove_sd(&mut self, path: &str) -> HostResult<()> {
+                self.files.remove(path);
+                Ok(())
+            }
+            fn commit_set(&mut self, payload: &[u8]) -> HostResult<()> {
+                if let Some(msg) = self.fail_commit {
+                    return Err(msg.into());
+                }
+                let count = payload[0] as usize;
+                let keep = payload[1];
+                let mut parts = payload[2..].split(|&b| b == 0).take(count * 3);
+                let mut triples = Vec::new();
+                for _ in 0..count {
+                    let live = std::str::from_utf8(parts.next().unwrap())?.to_string();
+                    let staged = std::str::from_utf8(parts.next().unwrap())?.to_string();
+                    let bak = std::str::from_utf8(parts.next().unwrap())?.to_string();
+                    triples.push((live, staged, bak));
+                }
+                for (i, (live, staged, bak)) in triples.into_iter().enumerate() {
+                    let old = self.files.remove(&live).unwrap();
+                    let new = self.files.remove(&staged).unwrap();
+                    self.files.insert(live, new);
+                    if keep & (1 << i) != 0 {
+                        self.files.insert(bak, old);
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let new_lib = dir.path().join("libil2cpp.so");
+        let new_apk = dir.path().join("code.apk");
+        std::fs::write(&new_lib, b"new-lib").unwrap();
+        std::fs::write(&new_apk, b"new-apk").unwrap();
+        let old_lib_sha = FakeSd::hex(b"old-lib");
+        let old_apk_sha = FakeSd::hex(b"old-apk");
+
+        let make_specs = |exp_lib: &str| {
+            vec![
+                ReplaceSpec {
+                    local: new_lib.clone(),
+                    remote: "/switch/peak/libil2cpp.so".into(),
+                    expected_sha256: Some(exp_lib.into()),
+                    sd_backup: Some("/switch/peak/libil2cpp.so.bak".into()),
+                },
+                ReplaceSpec {
+                    local: new_apk.clone(),
+                    remote: "/switch/peak/code.apk".into(),
+                    expected_sha256: Some(old_apk_sha.clone()),
+                    sd_backup: Some("/switch/peak/code.apk.bak".into()),
+                },
+            ]
+        };
+        let make_sd = || FakeSd {
+            files: BTreeMap::from([
+                ("/switch/peak/libil2cpp.so".into(), b"old-lib".to_vec()),
+                ("/switch/peak/code.apk".into(), b"old-apk".to_vec()),
+            ]),
+            fail_upload_on: None,
+            uploads: 0,
+            fail_commit: None,
+        };
+
+        // 1. Wrong expected old hash changes nothing and uploads nothing.
+        let mut sd = make_sd();
+        let bad_specs = make_specs(&"0".repeat(64));
+        let exp = validate_set_specs(&bad_specs).unwrap();
+        let err = replace_set_with(&mut sd, &bad_specs, &exp, 1).unwrap_err();
+        assert!(err.to_string().contains("expected SHA-256 mismatch"));
+        assert_eq!(sd.uploads, 0);
+        assert_eq!(sd.files["/switch/peak/libil2cpp.so"], b"old-lib");
+
+        // 2. Existing SD backup name changes nothing and uploads nothing.
+        let mut sd = make_sd();
+        sd.files.insert("/switch/peak/code.apk.bak".into(), b"keep-me".to_vec());
+        let specs = make_specs(&old_lib_sha);
+        let exp = validate_set_specs(&specs).unwrap();
+        let err = replace_set_with(&mut sd, &specs, &exp, 2).unwrap_err();
+        assert!(err.to_string().contains("already exists"));
+        assert_eq!(sd.uploads, 0);
+        assert_eq!(sd.files["/switch/peak/code.apk.bak"], b"keep-me");
+
+        // 3. Disconnect during second upload cleans up first staged file and keeps originals.
+        let mut sd = make_sd();
+        sd.fail_upload_on = Some(2);
+        let err = replace_set_with(&mut sd, &specs, &exp, 3).unwrap_err();
+        assert!(err.to_string().contains("original files remain in place"));
+        assert_eq!(sd.files.len(), 2);
+        assert_eq!(sd.files["/switch/peak/libil2cpp.so"], b"old-lib");
+
+        // 4. Commit rollback error cleans staged files and confirms originals intact.
+        let mut sd = make_sd();
+        sd.fail_commit = Some("Switch filesystem error 0x00001234");
+        let err = replace_set_with(&mut sd, &specs, &exp, 4).unwrap_err();
+        assert!(err.to_string().contains("Swap rolled back"));
+        assert_eq!(sd.files.len(), 2);
+        assert_eq!(sd.files["/switch/peak/libil2cpp.so"], b"old-lib");
+
+        // 5. Happy path swaps both files and keeps both SD backups.
+        let mut sd = make_sd();
+        let res = replace_set_with(&mut sd, &specs, &exp, 5).unwrap();
+        assert_eq!(res["state"], "replaced");
+        assert_eq!(res["count"], 2);
+        assert_eq!(sd.files["/switch/peak/libil2cpp.so"], b"new-lib");
+        assert_eq!(sd.files["/switch/peak/code.apk"], b"new-apk");
+        assert_eq!(sd.files["/switch/peak/libil2cpp.so.bak"], b"old-lib");
+        assert_eq!(sd.files["/switch/peak/code.apk.bak"], b"old-apk");
     }
 }

@@ -8,7 +8,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-enum { PUT = 1, GET = 2, FINISH = 5, ABORT = 6, MKDIR = 9, MOVE = 10, REMOVE = 11, REPLACE = 26, HASH = 27, SYS_INFO = 28 };
+enum { PUT = 1, GET = 2, FINISH = 5, ABORT = 6, MKDIR = 9, MOVE = 10, REMOVE = 11, REPLACE = 26, HASH = 27, SYS_INFO = 28, REPLACE_SET = 29 };
 enum { INVALID = 0xff000001, EXISTS, MISMATCH, NO_SPACE, PROTECTED, MISSING = 0x202, IO_FAILED = 0x1234 };
 
 static char root[128];
@@ -314,6 +314,79 @@ static void hash_and_sys_info(void) {
     CHECK(tid == 0);
 }
 
+static u32 run_replace_set(u8 count, u8 keep_mask, const char *const *paths) {
+    u8 buf[CONTROL_SIZE - 64];
+    u32 pos = 0;
+    buf[pos++] = count;
+    buf[pos++] = keep_mask;
+    for (u8 i = 0; i < count * 3; i++) {
+        size_t n = strlen(paths[i]) + 1;
+        memcpy(buf + pos, paths[i], n);
+        pos += (u32)n;
+    }
+    id++;
+    renames = 0;
+    return control(REPLACE_SET, 0, buf, pos);
+}
+
+static void replace_set_tests(void) {
+    const char *pair[] = {
+        "/set_lib.so", "/nx-stage-0.part", "/set_lib.bak",
+        "/set_code.apk", "/nx-stage-1.part", "/set_code.bak",
+    };
+    put_old("/set_lib.so");
+    put_old("/set_code.apk");
+    CHECK(send_new(PUT, "/nx-stage-0.part", false, sizeof new_data) == 0);
+    CHECK(send_new(PUT, "/nx-stage-1.part", false, sizeof new_data) == 0);
+
+    // Pre-flight refusal: existing backup leaves everything untouched.
+    put_old("/set_code.bak");
+    CHECK(run_replace_set(2, 3, pair) == EXISTS);
+    CHECK(IS_OLD("/set_lib.so") && IS_OLD("/set_code.apk") && IS_NEW("/nx-stage-0.part") && IS_NEW("/nx-stage-1.part"));
+    unlink(host("/set_code.bak"));
+
+    // Pre-flight refusal: protected path and duplicate path (case-insensitive).
+    const char *bad_prot[] = {"/atmosphere/x", "/nx-stage-0.part", "/set_lib.bak"};
+    CHECK(run_replace_set(1, 1, bad_prot) == PROTECTED);
+    const char *bad_dup[] = {"/set_lib.so", "/nx-stage-0.part", "/SET_LIB.SO"};
+    CHECK(run_replace_set(1, 1, bad_dup) == INVALID);
+
+    // Inject failure at each of the 4 renames: every failure restores ALL originals and stages.
+    for (int bit = 0; bit < 4; bit++) {
+        fail_mask = 1 << bit;
+        CHECK(run_replace_set(2, 3, pair) == IO_FAILED);
+        CHECK(IS_OLD("/set_lib.so") && IS_OLD("/set_code.apk"));
+        CHECK(IS_NEW("/nx-stage-0.part") && IS_NEW("/nx-stage-1.part"));
+        CHECK(access(host("/set_lib.bak"), F_OK) != 0 && access(host("/set_code.bak"), F_OK) != 0);
+    }
+
+    // Failure during rollback reports RESTORE_FAILED.
+    fail_mask = (1 << 2) | (1 << 3); // fail 3rd rename (stage0->live0) and rollback (bak1->live1)
+    CHECK(run_replace_set(2, 3, pair) == RESTORE_FAILED);
+    // Restore test state from surviving backups for the next check.
+    fail_mask = 0;
+    CHECK(IS_OLD("/set_lib.bak") && IS_OLD("/set_code.bak"));
+    rename(host("/set_lib.bak"), host("/set_lib.so"));
+    rename(host("/set_code.bak"), host("/set_code.apk"));
+
+    // Happy path with keep_mask=3 (keep both backups on SD).
+    CHECK(run_replace_set(2, 3, pair) == 0);
+    CHECK(IS_NEW("/set_lib.so") && IS_NEW("/set_code.apk"));
+    CHECK(IS_OLD("/set_lib.bak") && IS_OLD("/set_code.bak"));
+    CHECK(access(host("/nx-stage-0.part"), F_OK) != 0 && access(host("/nx-stage-1.part"), F_OK) != 0);
+
+    // Happy path with keep_mask=0 (temporary backups removed automatically).
+    CHECK(send_new(PUT, "/nx-stage-0.part", false, sizeof new_data) == 0);
+    CHECK(send_new(PUT, "/nx-stage-1.part", false, sizeof new_data) == 0);
+    const char *temp_pair[] = {
+        "/set_lib.so", "/nx-stage-0.part", "/nx-old-0.old",
+        "/set_code.apk", "/nx-stage-1.part", "/nx-old-1.old",
+    };
+    CHECK(run_replace_set(2, 0, temp_pair) == 0);
+    CHECK(IS_NEW("/set_lib.so") && IS_NEW("/set_code.apk"));
+    CHECK(access(host("/nx-old-0.old"), F_OK) != 0 && access(host("/nx-old-1.old"), F_OK) != 0);
+}
+
 int main(void) {
     static const char file[] = "/switchroot/w/bl33.bin";
     strcpy(root, "/tmp/nx-files-test-XXXXXX");
@@ -371,6 +444,7 @@ int main(void) {
     paired_swap();
     interrupted_log();
     hash_and_sys_info();
+    replace_set_tests();
 
     char cmd[160];
     snprintf(cmd, sizeof cmd, "rm -r '%s'", root);
