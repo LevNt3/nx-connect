@@ -698,32 +698,41 @@ fn build_replace_set_payload(items: &[(&str, &str, &str, bool)]) -> HostResult<V
     Ok(out)
 }
 
+fn paths_overlap_fat(a: &str, b: &str) -> bool {
+    a == b
+        || (a.len() > b.len() && a.starts_with(b) && a.as_bytes()[b.len()] == b'/')
+        || (b.len() > a.len() && b.starts_with(a) && b.as_bytes()[a.len()] == b'/')
+}
+
 fn validate_set_specs(specs: &[ReplaceSpec]) -> HostResult<Vec<Option<String>>> {
     if specs.is_empty() || specs.len() > 8 {
-        return Err("replace-set requires between 1 and 8 files".into());
+        return Err(NxError::usage("replace-set requires between 1 and 8 files"));
     }
-    let mut seen = Vec::with_capacity(specs.len() * 2);
+    let mut seen: Vec<String> = Vec::with_capacity(specs.len() * 2);
     let mut expected = Vec::with_capacity(specs.len());
-    for spec in specs {
-        validate_path(&spec.remote)?;
-        if !replaceable(&spec.remote) {
+    let mut check_unique = |path: &str| -> HostResult<()> {
+        validate_path(path)?;
+        if !replaceable(path) {
             return Err(NxError::refused("protected SD path"));
         }
-        let low = spec.remote.to_ascii_lowercase();
-        if seen.contains(&low) {
-            return Err(format!("duplicate SD path in replace-set: {}", spec.remote).into());
+        if has_short_name(path) {
+            return Err(NxError::refused(format!(
+                "FAT short-name alias is not allowed in replace-set: {path}"
+            )));
+        }
+        let low = path.to_ascii_lowercase();
+        if seen.iter().any(|prev| paths_overlap_fat(prev, &low)) {
+            return Err(NxError::refused(format!(
+                "overlapping SD path in replace-set: {path}"
+            )));
         }
         seen.push(low);
+        Ok(())
+    };
+    for spec in specs {
+        check_unique(&spec.remote)?;
         if let Some(ref bak) = spec.sd_backup {
-            validate_path(bak)?;
-            if !replaceable(bak) {
-                return Err(NxError::refused("protected SD path"));
-            }
-            let bak_low = bak.to_ascii_lowercase();
-            if seen.contains(&bak_low) {
-                return Err(format!("duplicate SD path in replace-set: {bak}").into());
-            }
-            seen.push(bak_low);
+            check_unique(bak)?;
         }
         expected.push(match &spec.expected_sha256 {
             Some(h) => Some(validate_sha256_hex(h)?),
@@ -1709,5 +1718,57 @@ mod tests {
         assert!(ops8.lock().unwrap().is_empty());
         assert_eq!(store8.lock().unwrap()["/switchroot/w/bl33.bin"], old_bytes);
         srv8.join().unwrap();
+    }
+
+    #[test]
+    fn replace_set_preflight_refuses_overlapping_and_fat_alias_paths() {
+        let spec = |remote: &str, bak: Option<&str>| ReplaceSpec {
+            local: PathBuf::from("unused"),
+            remote: remote.into(),
+            expected_sha256: None,
+            sd_backup: bak.map(str::to_string),
+        };
+        let cases: &[(&str, Vec<ReplaceSpec>)] = &[
+            (
+                "duplicate destination across entries (case-only)",
+                vec![spec("/switch/peak/a.bin", None), spec("/SWITCH/PEAK/A.BIN", None)],
+            ),
+            (
+                "backup collides with own destination (case-only)",
+                vec![spec("/switch/peak/a.bin", Some("/switch/PEAK/A.bin"))],
+            ),
+            (
+                "backup of entry 0 collides with destination of entry 1 (case-only)",
+                vec![
+                    spec("/switch/peak/a.bin", Some("/switch/peak/B.BIN")),
+                    spec("/switch/peak/b.bin", Some("/switch/peak/b.bak")),
+                ],
+            ),
+            (
+                "backup of entry 0 collides with backup of entry 1 (case-only)",
+                vec![
+                    spec("/switch/peak/a.bin", Some("/switch/peak/shared.bak")),
+                    spec("/switch/peak/b.bin", Some("/SWITCH/PEAK/SHARED.BAK")),
+                ],
+            ),
+            (
+                "ancestor/descendant overlap (case-only)",
+                vec![spec("/switch/peak/a", Some("/SWITCH/PEAK/A/bak"))],
+            ),
+            (
+                "FAT short-name alias in subdirectory",
+                vec![spec("/switch/peak/LIBIL2~1.SO", None)],
+            ),
+        ];
+        for (label, specs) in cases {
+            let err = validate_set_specs(specs).unwrap_err();
+            assert_eq!(crate::classify_error(&*err), crate::ExitKind::Refused, "{label}");
+        }
+        // Distinct sibling prefix must still be allowed.
+        assert!(validate_set_specs(&[
+            spec("/switch/peak/a", Some("/switch/peak/a.bak")),
+            spec("/switch/peak/a2", Some("/switch/peak/a2.bak")),
+        ])
+        .is_ok());
     }
 }

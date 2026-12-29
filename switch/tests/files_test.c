@@ -356,11 +356,52 @@ static void replace_set_tests(void) {
     CHECK(IS_OLD("/set_lib.so") && IS_OLD("/set_code.apk") && IS_NEW("/nx-stage-0.part") && IS_NEW("/nx-stage-1.part"));
     unlink(host("/set_code.bak"));
 
-    // Pre-flight refusal: protected path and duplicate path (case-insensitive).
+    // Pre-flight refusal: protected path, cross-entry overlaps (case-only FAT aliases),
+    // ancestor/descendant collisions, and FAT short-name aliases — all with zero renames.
     const char *bad_prot[] = {"/atmosphere/x", "/nx-stage-0.part", "/set_lib.bak"};
-    CHECK(run_replace_set(1, 1, bad_prot) == PROTECTED);
-    const char *bad_dup[] = {"/set_lib.so", "/nx-stage-0.part", "/SET_LIB.SO"};
-    CHECK(run_replace_set(1, 1, bad_dup) == INVALID);
+    CHECK(run_replace_set(1, 1, bad_prot) == PROTECTED && renames == 0);
+    const char *bad_same_entry[] = {"/set_lib.so", "/nx-stage-0.part", "/SET_LIB.SO"};
+    CHECK(run_replace_set(1, 1, bad_same_entry) == INVALID && renames == 0);
+    const char *bad_live_dup[] = {
+        "/set_lib.so", "/nx-stage-0.part", "/set_lib.bak",
+        "/SET_LIB.SO", "/nx-stage-1.part", "/set_code.bak",
+    };
+    CHECK(run_replace_set(2, 3, bad_live_dup) == INVALID && renames == 0);
+    const char *bad_bak_hits_live[] = {
+        "/set_lib.so", "/nx-stage-0.part", "/SET_CODE.APK",
+        "/set_code.apk", "/nx-stage-1.part", "/set_code.bak",
+    };
+    CHECK(run_replace_set(2, 3, bad_bak_hits_live) == INVALID && renames == 0);
+    const char *bad_bak_dup[] = {
+        "/set_lib.so", "/nx-stage-0.part", "/shared.bak",
+        "/set_code.apk", "/nx-stage-1.part", "/SHARED.BAK",
+    };
+    CHECK(run_replace_set(2, 3, bad_bak_dup) == INVALID && renames == 0);
+    const char *bad_stage_hits_live[] = {
+        "/set_lib.so", "/SET_CODE.APK", "/set_lib.bak",
+        "/set_code.apk", "/nx-stage-1.part", "/set_code.bak",
+    };
+    CHECK(run_replace_set(2, 3, bad_stage_hits_live) == INVALID && renames == 0);
+    const char *bad_stage_dup[] = {
+        "/set_lib.so", "/nx-stage-0.part", "/set_lib.bak",
+        "/set_code.apk", "/NX-STAGE-0.PART", "/set_code.bak",
+    };
+    CHECK(run_replace_set(2, 3, bad_stage_dup) == INVALID && renames == 0);
+    const char *bad_stage_hits_bak[] = {
+        "/set_lib.so", "/nx-stage-0.part", "/set_lib.bak",
+        "/set_code.apk", "/SET_LIB.BAK", "/set_code.bak",
+    };
+    CHECK(run_replace_set(2, 3, bad_stage_hits_bak) == INVALID && renames == 0);
+    const char *bad_ancestor[] = {
+        "/set_lib.so", "/nx-stage-0.part", "/SET_LIB.SO/sub.bak",
+    };
+    CHECK(run_replace_set(1, 1, bad_ancestor) == INVALID && renames == 0);
+    const char *bad_short[] = {
+        "/set_lib.so", "/nx-stage-0.part", "/switch/LIBIL2~1.BAK",
+    };
+    CHECK(run_replace_set(1, 1, bad_short) == INVALID && renames == 0);
+    CHECK(IS_OLD("/set_lib.so") && IS_OLD("/set_code.apk"));
+    CHECK(IS_NEW("/nx-stage-0.part") && IS_NEW("/nx-stage-1.part"));
 
     // Inject failure at each of the 4 renames: every failure restores ALL originals and stages.
     for (int bit = 0; bit < 4; bit++) {

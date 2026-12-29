@@ -351,6 +351,22 @@ static void fs_path(char dst[FS_MAX_PATH], const char *src) {
     memcpy(dst, src, n);
 }
 
+static bool has_short_name(const char *path) {
+    for (const char *p = path; (p = strchr(p, '~')) != NULL; p++) {
+        if (p[1] >= '0' && p[1] <= '9') return true;
+    }
+    return false;
+}
+
+static bool paths_overlap(const char *a, const char *b) {
+    size_t la = strlen(a), lb = strlen(b);
+    if (la == lb) return !strcasecmp(a, b);
+    const char *shorter = la < lb ? a : b;
+    const char *longer = la < lb ? b : a;
+    size_t ls = la < lb ? la : lb;
+    return !strncasecmp(longer, shorter, ls) && longer[ls] == '/';
+}
+
 static Result replace_set(const u8 *data, u32 len) {
     if (len < 2) return INVALID;
     u8 count = data[0], keep_mask = data[1];
@@ -361,8 +377,9 @@ static Result replace_set(const u8 *data, u32 len) {
         Result rc = next_cstr(data, len, &pos, &paths[i]);
         if (R_FAILED(rc)) return rc;
         if (!replaceable(paths[i])) return PROTECTED;
+        if (has_short_name(paths[i])) return INVALID;
         for (u8 j = 0; j < i; ++j) {
-            if (!strcasecmp(paths[i], paths[j])) return INVALID;
+            if (paths_overlap(paths[i], paths[j])) return INVALID;
         }
     }
     if (pos != len) return INVALID;
