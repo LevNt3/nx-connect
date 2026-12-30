@@ -171,14 +171,28 @@ fn decode(request: &[u8; 16], reply: &[u8], transport: &str, address: Option<Str
     Ok(obj)
 }
 
+pub(crate) trait BulkIo: Send + Sync {
+    fn write_bulk(&self, buf: &[u8], timeout: Duration) -> Result<usize, rusb::Error>;
+    fn read_bulk(&self, buf: &mut [u8], timeout: Duration) -> Result<usize, rusb::Error>;
+}
+
 struct UsbRaw {
     handle: rusb::DeviceHandle<rusb::GlobalContext>,
     input: u8,
     output: u8,
 }
 
-enum Usb {
-    Direct(UsbRaw),
+impl BulkIo for UsbRaw {
+    fn write_bulk(&self, buf: &[u8], timeout: Duration) -> Result<usize, rusb::Error> {
+        self.handle.write_bulk(self.output, buf, timeout)
+    }
+    fn read_bulk(&self, buf: &mut [u8], timeout: Duration) -> Result<usize, rusb::Error> {
+        self.handle.read_bulk(self.input, buf, timeout)
+    }
+}
+
+pub(crate) enum Usb {
+    Direct(Box<dyn BulkIo>),
     Lan(lan::LanLink),
 }
 
@@ -275,7 +289,7 @@ fn connect() -> HostResult<Option<Usb>> {
     let pref = std::env::var("NX_TRANSPORT").unwrap_or_default();
     if !pref.eq_ignore_ascii_case("lan") {
         if let Some(raw) = connect_usb()? {
-            return Ok(Some(Usb::Direct(raw)));
+            return Ok(Some(Usb::Direct(Box::new(raw))));
         }
         if pref.eq_ignore_ascii_case("usb") {
             return Ok(None);
@@ -300,7 +314,7 @@ impl Usb {
             Usb::Direct(u) => {
                 let mut rem = bytes;
                 while !rem.is_empty() {
-                    let n = u.handle.write_bulk(u.output, rem, timeout)?;
+                    let n = u.write_bulk(rem, timeout)?;
                     if n == 0 {
                         return Err(NxError::disconnected("short USB write"));
                     }
@@ -316,7 +330,7 @@ impl Usb {
             Usb::Direct(u) => {
                 let mut rem = bytes;
                 while !rem.is_empty() {
-                    let n = u.handle.read_bulk(u.input, rem, timeout)?;
+                    let n = u.read_bulk(rem, timeout)?;
                     if n == 0 {
                         return Err(NxError::disconnected("short USB read"));
                     }
@@ -331,7 +345,50 @@ impl Usb {
         match self {
             Usb::Direct(u) => {
                 self.send(req, timeout)?;
-                Ok(u.handle.read_bulk(u.input, reply, timeout)?)
+                let start = Instant::now();
+                let mut got = u.read_bulk(reply, timeout)?;
+                if got == 0 {
+                    return Err(NxError::disconnected("short USB read"));
+                }
+                // Reassemble split USB bulk replies for matching NXSTAT01 / NXFILE03 headers.
+                let min_hdr = if req.len() == 16 && req.starts_with(b"NXSTAT01") {
+                    Some(24usize)
+                } else if req.len() >= 32 && req.starts_with(b"NXFILE03") {
+                    Some(24usize)
+                } else {
+                    None
+                };
+                if let Some(hdr_len) = min_hdr {
+                    while got < hdr_len && reply[..got.min(16)] == req[..got.min(16)] {
+                        let rem = timeout.saturating_sub(start.elapsed());
+                        if rem.is_zero() {
+                            return Err(rusb::Error::Timeout.into());
+                        }
+                        let n = u.read_bulk(&mut reply[got..], rem)?;
+                        if n == 0 {
+                            return Err(NxError::disconnected("short USB read"));
+                        }
+                        got += n;
+                    }
+                    if req.starts_with(b"NXFILE03") && got >= 24 && reply[..16] == req[..16] {
+                        let body_len = u32::from_le_bytes(reply[20..24].try_into()?) as usize;
+                        if body_len <= reply.len().saturating_sub(24) {
+                            let expected = 24 + body_len + usize::from((24 + body_len).is_multiple_of(64));
+                            while got < expected {
+                                let rem = timeout.saturating_sub(start.elapsed());
+                                if rem.is_zero() {
+                                    return Err(rusb::Error::Timeout.into());
+                                }
+                                let n = u.read_bulk(&mut reply[got..], rem)?;
+                                if n == 0 {
+                                    return Err(NxError::disconnected("short USB read"));
+                                }
+                                got += n;
+                            }
+                        }
+                    }
+                }
+                Ok(got)
             }
             Usb::Lan(l) => l.exchange(req, reply, timeout),
         }
@@ -344,12 +401,28 @@ impl Usb {
         };
         for _ in 0..2 {
             match self.probe() {
-                Err(e) if !matches!(e.downcast_ref(), Some(rusb::Error::NoDevice | rusb::Error::Io)) => {
+                Err(e)
+                    if !matches!(
+                        e.downcast_ref(),
+                        Some(rusb::Error::NoDevice | rusb::Error::Io | rusb::Error::Pipe | rusb::Error::NotFound)
+                    ) && !e.to_string().contains("short USB write") =>
+                {
                     let mut junk = vec![0; files::STREAM_CHUNK];
                     let start = Instant::now();
-                    while u.handle.read_bulk(u.input, &mut junk, Duration::from_millis(100)).is_ok() {
-                        if start.elapsed() > Duration::from_secs(10) {
-                            return Err("the Switch is still sending an interrupted download. Try again, or replug the cable".into());
+                    loop {
+                        match u.read_bulk(&mut junk, Duration::from_millis(100)) {
+                            Ok(0) => break, // ZLP: do not spin on zero-byte reads.
+                            Ok(_) => {
+                                if start.elapsed() > Duration::from_secs(10) {
+                                    return Err(NxError::disconnected(
+                                        "the Switch is still sending an interrupted download. Try again, or replug the cable",
+                                    ));
+                                }
+                            }
+                            Err(rusb::Error::NoDevice | rusb::Error::Io | rusb::Error::Pipe) => {
+                                return Err(e);
+                            }
+                            Err(_) => break,
                         }
                     }
                     // Drop the interrupted transfer too, or the next command is refused as busy.
@@ -1596,5 +1669,233 @@ mod tests {
             Some(Duration::from_secs(15))
         );
         assert_eq!(validate_timeout_secs(None).unwrap(), None);
+    }
+
+    #[test]
+    fn usb_partial_reads_writes_zlp_and_64b_512b_padding() {
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+
+        struct ScriptedBulk {
+            max_write: usize,
+            reads: Mutex<VecDeque<Result<Vec<u8>, rusb::Error>>>,
+            writes: Arc<Mutex<Vec<Vec<u8>>>>,
+            fail_write: Mutex<Option<Result<usize, rusb::Error>>>,
+        }
+        impl BulkIo for ScriptedBulk {
+            fn write_bulk(&self, buf: &[u8], _timeout: Duration) -> Result<usize, rusb::Error> {
+                if let Some(res) = self.fail_write.lock().unwrap().take() {
+                    return res;
+                }
+                let n = buf.len().min(self.max_write);
+                self.writes.lock().unwrap().push(buf[..n].to_vec());
+                Ok(n)
+            }
+            fn read_bulk(&self, buf: &mut [u8], _timeout: Duration) -> Result<usize, rusb::Error> {
+                let item = self
+                    .reads
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(Err(rusb::Error::Timeout))?;
+                let n = item.len().min(buf.len());
+                buf[..n].copy_from_slice(&item[..n]);
+                Ok(n)
+            }
+        }
+
+        // Verify build_control never lands on 64-byte or 512-byte USB packet boundaries.
+        let mut pkt = Vec::new();
+        files::build_control(&mut pkt, &[1; 8], 0, 5, &[0xaa; 32]);
+        assert_eq!(pkt.len(), 65);
+        files::build_control(&mut pkt, &[1; 8], 0, 1, &[b'x'; 480]);
+        assert_eq!(pkt.len(), 513);
+
+        // 1. Split 65-byte padded NXFILE03 reply (10 + 54 + 1) and split writes (17 B max).
+        let req_id = *b"usbframe";
+        let mut req = Vec::new();
+        files::build_control(&mut req, &req_id, 0, 7, b"/");
+        let mut rep65 = Vec::with_capacity(65);
+        rep65.extend_from_slice(&req[..16]);
+        rep65.extend_from_slice(&0u32.to_le_bytes());
+        rep65.extend_from_slice(&40u32.to_le_bytes());
+        rep65.extend_from_slice(&[0x5a; 40]);
+        rep65.push(0); // 64 -> 65 byte pad
+        assert_eq!(rep65.len(), 65);
+
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let usb = Usb::Direct(Box::new(ScriptedBulk {
+            max_write: 17,
+            reads: Mutex::new(VecDeque::from([
+                Ok(rep65[..10].to_vec()),
+                Ok(rep65[10..64].to_vec()),
+                Ok(rep65[64..65].to_vec()),
+            ])),
+            writes: Arc::clone(&writes),
+            fail_write: Mutex::new(None),
+        }));
+        let mut out = [0u8; 4096];
+        let got = usb.exchange(&req, &mut out, Duration::from_secs(2)).unwrap();
+        assert_eq!(got, 65);
+        assert_eq!(&out[..got], rep65.as_slice());
+        assert_eq!(writes.lock().unwrap().concat(), req);
+
+        // 2. Split 513-byte padded NXFILE03 reply (512 + 1) across USB 2.0 HS packet boundary.
+        let mut rep513 = Vec::with_capacity(513);
+        rep513.extend_from_slice(&req[..16]);
+        rep513.extend_from_slice(&0u32.to_le_bytes());
+        rep513.extend_from_slice(&488u32.to_le_bytes());
+        rep513.extend_from_slice(&[0x33; 488]);
+        rep513.push(0);
+        let usb513 = Usb::Direct(Box::new(ScriptedBulk {
+            max_write: 64,
+            reads: Mutex::new(VecDeque::from([
+                Ok(rep513[..512].to_vec()),
+                Ok(rep513[512..513].to_vec()),
+            ])),
+            writes: Arc::new(Mutex::new(Vec::new())),
+            fail_write: Mutex::new(None),
+        }));
+        let got513 = usb513.exchange(&req, &mut out, Duration::from_secs(2)).unwrap();
+        assert_eq!(got513, 513);
+        assert_eq!(&out[..got513], rep513.as_slice());
+
+        // 3. ZLP Ok(0) on exchange (initial read or mid-reassembly), recv_exact, and write -> Disconnected (3).
+        let usb_zlp = Usb::Direct(Box::new(ScriptedBulk {
+            max_write: 64,
+            reads: Mutex::new(VecDeque::from([Ok(vec![])])),
+            writes: Arc::new(Mutex::new(Vec::new())),
+            fail_write: Mutex::new(None),
+        }));
+        assert_eq!(
+            classify_error(&*usb_zlp.exchange(&req, &mut out, Duration::from_secs(1)).unwrap_err()),
+            ExitKind::Disconnected
+        );
+        let usb_mid_zlp = Usb::Direct(Box::new(ScriptedBulk {
+            max_write: 64,
+            reads: Mutex::new(VecDeque::from([Ok(rep65[..10].to_vec()), Ok(vec![])])),
+            writes: Arc::new(Mutex::new(Vec::new())),
+            fail_write: Mutex::new(None),
+        }));
+        assert_eq!(
+            classify_error(&*usb_mid_zlp.exchange(&req, &mut out, Duration::from_secs(1)).unwrap_err()),
+            ExitKind::Disconnected
+        );
+        let usb_w0 = Usb::Direct(Box::new(ScriptedBulk {
+            max_write: 64,
+            reads: Mutex::new(VecDeque::new()),
+            writes: Arc::new(Mutex::new(Vec::new())),
+            fail_write: Mutex::new(Some(Ok(0))),
+        }));
+        assert_eq!(
+            classify_error(&*usb_w0.send(b"abc", Duration::from_secs(1)).unwrap_err()),
+            ExitKind::Disconnected
+        );
+        let mut exact = [0u8; 8];
+        assert_eq!(
+            classify_error(&*usb_zlp.recv_exact(&mut exact, Duration::from_secs(1)).unwrap_err()),
+            ExitKind::Disconnected
+        );
+    }
+
+    #[test]
+    fn usb_status_drains_stale_pipe_and_handles_zlp_disconnect_timeout() {
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+
+        // Dynamic USB responder that echoes NXSTAT01 IDs after scripted stale junk/errors.
+        struct StatusBulk {
+            script: Mutex<VecDeque<Result<Vec<u8>, rusb::Error>>>,
+            last_req: Mutex<Vec<u8>>,
+            write_ops: Arc<Mutex<Vec<Vec<u8>>>>,
+            split_status: bool,
+        }
+        impl BulkIo for StatusBulk {
+            fn write_bulk(&self, buf: &[u8], _timeout: Duration) -> Result<usize, rusb::Error> {
+                self.write_ops.lock().unwrap().push(buf.to_vec());
+                *self.last_req.lock().unwrap() = buf.to_vec();
+                Ok(buf.len())
+            }
+            fn read_bulk(&self, buf: &mut [u8], _timeout: Duration) -> Result<usize, rusb::Error> {
+                if let Some(item) = self.script.lock().unwrap().pop_front() {
+                    let data = item?;
+                    let n = data.len().min(buf.len());
+                    buf[..n].copy_from_slice(&data[..n]);
+                    return Ok(n);
+                }
+                let req = self.last_req.lock().unwrap().clone();
+                if req.len() == 16 && req.starts_with(b"NXSTAT01") {
+                    let mut rep = [0u8; 24];
+                    rep[..16].copy_from_slice(&req);
+                    rep[16..24].copy_from_slice(&[3, 23, 6, 0, 91, 2, 1, 11]);
+                    if self.split_status {
+                        self.script.lock().unwrap().push_front(Ok(rep[12..24].to_vec()));
+                        buf[..12].copy_from_slice(&rep[..12]);
+                        return Ok(12);
+                    }
+                    buf[..24].copy_from_slice(&rep);
+                    return Ok(24);
+                }
+                Err(rusb::Error::Timeout)
+            }
+        }
+
+        // 1. Stale leftover download chunk + ZLP during drain -> drains, sends ABORT, reassembles split NXSTAT01!
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        let usb = Usb::Direct(Box::new(StatusBulk {
+            script: Mutex::new(VecDeque::from([
+                Ok(vec![0xee; 64]), // probe 1 gets stale junk -> invalid response
+                Ok(vec![0xee; 64]), // drain read 1
+                Ok(vec![]),         // drain read 2 gets ZLP -> must break immediately (not spin 10s!)
+                Err(rusb::Error::Timeout), // ABORT reply timeout (ignored)
+            ])),
+            last_req: Mutex::new(Vec::new()),
+            write_ops: Arc::clone(&ops),
+            split_status: true,
+        }));
+        let t0 = Instant::now();
+        let st = usb.status().unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(2), "ZLP drain must not spin");
+        assert_eq!(st["connected"], true);
+        assert_eq!(st["battery_percent"], 91);
+        assert_eq!(st["file_hash"], true);
+        assert!(
+            ops.lock()
+                .unwrap()
+                .iter()
+                .any(|w| w.len() >= 32 && w.starts_with(b"NXFILE03") && w[28] == files::ABORT),
+            "expected ABORT during stale pipe recovery"
+        );
+
+        // 2. NoDevice fails immediately with Disconnected (3) and zero ABORTs.
+        let ops2 = Arc::new(Mutex::new(Vec::new()));
+        let usb_gone = Usb::Direct(Box::new(StatusBulk {
+            script: Mutex::new(VecDeque::from([Err(rusb::Error::NoDevice)])),
+            last_req: Mutex::new(Vec::new()),
+            write_ops: Arc::clone(&ops2),
+            split_status: false,
+        }));
+        let err = usb_gone.status().unwrap_err();
+        assert_eq!(classify_error(&*err), ExitKind::Disconnected);
+        assert_eq!(ops2.lock().unwrap().len(), 1, "must not retry or send ABORT on NoDevice");
+
+        // 3. Persistent Timeout fails cleanly with Disconnected (3) and helpful wake message.
+        let usb_to = Usb::Direct(Box::new(StatusBulk {
+            script: Mutex::new(VecDeque::from([
+                Err(rusb::Error::Timeout),
+                Err(rusb::Error::Timeout),
+                Err(rusb::Error::Timeout),
+                Err(rusb::Error::Timeout),
+                Err(rusb::Error::Timeout),
+                Err(rusb::Error::Timeout),
+                Err(rusb::Error::Timeout),
+            ])),
+            last_req: Mutex::new(Vec::new()),
+            write_ops: Arc::new(Mutex::new(Vec::new())),
+            split_status: false,
+        }));
+        let err_to = usb_to.status().unwrap_err();
+        assert_eq!(classify_error(&*err_to), ExitKind::Disconnected);
+        assert!(err_to.to_string().contains("not answering"));
     }
 }

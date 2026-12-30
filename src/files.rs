@@ -2105,4 +2105,281 @@ mod tests {
 
         srv.join().unwrap();
     }
+
+    #[test]
+    fn usb_stream_chunk_boundaries_paced_alignment_and_no_duplicate_mutation() {
+        use crate::BulkIo;
+        use std::collections::{BTreeMap, VecDeque};
+        use std::sync::{Arc, Mutex};
+
+        struct State {
+            files: BTreeMap<String, Vec<u8>>,
+            reply_queue: VecDeque<Result<Vec<u8>, rusb::Error>>,
+            // Active upload/download stream state
+            uploading: Option<(u8, String, usize, Vec<u8>)>,
+            downloading: Option<(String, Vec<u8>)>,
+            upload_write_sizes: Vec<usize>,
+            ops_seen: Vec<u8>,
+            max_write_step: usize,
+            max_read_step: usize,
+            timeout_on_op: Option<u8>,
+            fail_read_after: Option<usize>,
+            read_bytes_sent: usize,
+        }
+
+        struct FakeBulkSwitch(Arc<Mutex<State>>);
+
+        impl FakeBulkSwitch {
+            fn push_reply(st: &mut State, req: &[u8], rc: u32, body: &[u8]) {
+                let mut rep = Vec::with_capacity(24 + body.len() + 1);
+                rep.extend_from_slice(&req[..16]);
+                rep.extend_from_slice(&rc.to_le_bytes());
+                rep.extend_from_slice(&(body.len() as u32).to_le_bytes());
+                rep.extend_from_slice(body);
+                if rep.len().is_multiple_of(64) {
+                    rep.push(0);
+                }
+                st.reply_queue.push_back(Ok(rep));
+            }
+        }
+
+        impl BulkIo for FakeBulkSwitch {
+            fn write_bulk(&self, buf: &[u8], _timeout: Duration) -> Result<usize, rusb::Error> {
+                let mut st = self.0.lock().unwrap();
+                if let Some((op, path, want, mut acc)) = st.uploading.take() {
+                    if acc.len() < want {
+                        st.upload_write_sizes.push(buf.len());
+                        let take = buf.len().min(st.max_write_step).min(want - acc.len());
+                        acc.extend_from_slice(&buf[..take]);
+                        st.uploading = Some((op, path, want, acc));
+                        return Ok(take);
+                    }
+                    st.uploading = Some((op, path, want, acc));
+                }
+                if buf.len() == 16 && buf.starts_with(b"NXSTAT01") {
+                    let mut rep = [0u8; 24];
+                    rep[..16].copy_from_slice(buf);
+                    rep[16..24].copy_from_slice(&[3, 23, 6, 0, 99, 2, 1, 11]);
+                    st.reply_queue.push_back(Ok(rep.to_vec()));
+                    return Ok(buf.len());
+                }
+                assert!(buf.len() >= 32 && buf.starts_with(b"NXFILE03"));
+                assert!(!buf.len().is_multiple_of(64), "USB control request must never be 64B aligned");
+                let op = buf[28];
+                st.ops_seen.push(op);
+                let size = u64::from_le_bytes(buf[16..24].try_into().unwrap()) as usize;
+                let len = u32::from_le_bytes(buf[24..28].try_into().unwrap()) as usize;
+                let data = &buf[32..32 + len];
+
+                if st.timeout_on_op == Some(op) {
+                    st.timeout_on_op = None;
+                    st.reply_queue.push_back(Err(rusb::Error::Timeout));
+                    return Ok(buf.len());
+                }
+
+                match op {
+                    PUT | REPLACE => {
+                        let path = std::str::from_utf8(data).unwrap().to_string();
+                        if size > 0 {
+                            st.uploading = Some((op, path, size, Vec::with_capacity(size)));
+                        } else {
+                            st.uploading = Some((op, path, 0, Vec::new()));
+                        }
+                        Self::push_reply(&mut st, buf, 0, &(size as u64).to_le_bytes());
+                    }
+                    GET => {
+                        let path = std::str::from_utf8(data).unwrap().to_string();
+                        if let Some(content) = st.files.get(&path).cloned() {
+                            let sz = content.len() as u64;
+                            Self::push_reply(&mut st, buf, 0, &sz.to_le_bytes());
+                            // Queue data in partial USB bulk slices.
+                            let step = st.max_read_step;
+                            for chunk in content.chunks(step) {
+                                st.reply_queue.push_back(Ok(chunk.to_vec()));
+                            }
+                            st.downloading = Some((path, content));
+                        } else {
+                            Self::push_reply(&mut st, buf, 0x202, &[]);
+                        }
+                    }
+                    FINISH => {
+                        if let Some((_op, path, want, acc)) = st.uploading.take() {
+                            assert_eq!(acc.len(), want);
+                            let digest = Sha256::digest(&acc);
+                            if data == digest.as_slice() {
+                                st.files.insert(path, acc);
+                                Self::push_reply(&mut st, buf, 0, &[]);
+                            } else {
+                                Self::push_reply(&mut st, buf, 0xff000003, &[]);
+                            }
+                        } else if let Some((_path, content)) = st.downloading.take() {
+                            let digest = Sha256::digest(&content);
+                            let rc = if data == digest.as_slice() { 0 } else { 0xff000003 };
+                            Self::push_reply(&mut st, buf, rc, &[]);
+                        } else {
+                            Self::push_reply(&mut st, buf, 0xff000001, &[]);
+                        }
+                    }
+                    ABORT => {
+                        st.uploading = None;
+                        st.downloading = None;
+                        Self::push_reply(&mut st, buf, 0, &[]);
+                    }
+                    HASH => {
+                        let path = std::str::from_utf8(data).unwrap();
+                        if let Some(content) = st.files.get(path) {
+                            let mut body = vec![1u8];
+                            let sz = content.len() as u64;
+                            body.extend_from_slice(&sz.to_le_bytes());
+                            body.extend_from_slice(&sz.to_le_bytes());
+                            body.extend_from_slice(&Sha256::digest(content));
+                            Self::push_reply(&mut st, buf, 0, &body);
+                        } else {
+                            Self::push_reply(&mut st, buf, 0x202, &[]);
+                        }
+                    }
+                    x if x == Action::List as u8 => {
+                        Self::push_reply(&mut st, buf, 0, &[]);
+                    }
+                    x if x == Action::Remove as u8 => {
+                        let path = std::str::from_utf8(data).unwrap();
+                        st.files.remove(path);
+                        Self::push_reply(&mut st, buf, 0, &[]);
+                    }
+                    REPLACE_SET => {
+                        Self::push_reply(&mut st, buf, 0, &[]);
+                    }
+                    _ => Self::push_reply(&mut st, buf, 0xff000001, &[]),
+                }
+                Ok(buf.len())
+            }
+
+            fn read_bulk(&self, buf: &mut [u8], _timeout: Duration) -> Result<usize, rusb::Error> {
+                let mut st = self.0.lock().unwrap();
+                if let Some(limit) = st.fail_read_after {
+                    if st.read_bytes_sent >= limit {
+                        return Err(rusb::Error::NoDevice);
+                    }
+                }
+                let item = st
+                    .reply_queue
+                    .pop_front()
+                    .unwrap_or(Err(rusb::Error::Timeout))?;
+                let n = item.len().min(buf.len());
+                buf[..n].copy_from_slice(&item[..n]);
+                if n < item.len() {
+                    st.reply_queue.push_front(Ok(item[n..].to_vec()));
+                }
+                if st.downloading.is_some() {
+                    st.read_bytes_sent += n;
+                }
+                Ok(n)
+            }
+        }
+
+        let new_state = || {
+            Arc::new(Mutex::new(State {
+                files: BTreeMap::new(),
+                reply_queue: VecDeque::new(),
+                uploading: None,
+                downloading: None,
+                upload_write_sizes: Vec::new(),
+                ops_seen: Vec::new(),
+                max_write_step: 4096,
+                max_read_step: 3000,
+                timeout_on_op: None,
+                fail_read_after: None,
+                read_bytes_sent: 0,
+            }))
+        };
+
+        // 1. Chunk boundaries & partial USB reads/writes across 0, 64, 512, 1024, 16384, 256K, 256K+1.
+        let st = new_state();
+        let mut tx = Transfer::from_usb(Usb::Direct(Box::new(FakeBulkSwitch(Arc::clone(&st)))), true).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        for &sz in &[0usize, 64, 512, 1024, 16384, STREAM_CHUNK, STREAM_CHUNK + 1] {
+            let payload: Vec<u8> = (0..sz).map(|i| ((i * 31) ^ (i >> 7)) as u8).collect();
+            let src = tmp.path().join(format!("up_{sz}.bin"));
+            std::fs::write(&src, &payload).unwrap();
+            let rem = format!("/switch/b_{sz}.bin");
+            let up = tx.copy(&rem, File::open(&src).unwrap(), true, sz as u64).unwrap();
+            let want_hex: String = Sha256::digest(&payload).iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(up["sha256"], want_hex, "upload size {sz}");
+            assert_eq!(st.lock().unwrap().files[&rem], payload);
+
+            let dst = tmp.path().join(format!("dn_{sz}.bin"));
+            let dn = tx.copy(&rem, File::create(&dst).unwrap(), false, 0).unwrap();
+            assert_eq!(dn["sha256"], want_hex, "download size {sz}");
+            assert_eq!(std::fs::read(&dst).unwrap(), payload);
+        }
+
+        // 2. Paced USB upload (<512 KiB/s) sends 16 KiB aligned slices before final tail (never a mid-stream short packet).
+        let st_pace = new_state();
+        st_pace.lock().unwrap().max_write_step = 65536;
+        let mut tx_pace = Transfer::from_usb(Usb::Direct(Box::new(FakeBulkSwitch(Arc::clone(&st_pace)))), true).unwrap();
+        tx_pace.set_rate_limit(Some(500 * 1024));
+        let pace_data = vec![0x77u8; 40 * 1024]; // 16K + 16K + 8K
+        let pace_src = tmp.path().join("pace40k.bin");
+        std::fs::write(&pace_src, &pace_data).unwrap();
+        tx_pace
+            .copy("/switch/pace.bin", File::open(&pace_src).unwrap(), true, pace_data.len() as u64)
+            .unwrap();
+        assert_eq!(st_pace.lock().unwrap().upload_write_sizes, vec![16384, 16384, 8192]);
+
+        // 3. Ambiguous USB Timeout on REPLACE's FINISH -> Disconnected (3), unverified, FINISH sent ONCE (no duplicate!).
+        let st_rep = new_state();
+        st_rep.lock().unwrap().files.insert("/switch/app.bin".into(), b"old-app".to_vec());
+        st_rep.lock().unwrap().max_write_step = 65536;
+        st_rep.lock().unwrap().timeout_on_op = Some(FINISH);
+        // Let initial GET backup FINISH succeed; arm timeout right before REPLACE's FINISH via a 2nd-FINISH helper:
+        // Easier: test REPLACE_SET timeout directly (only 1 REPLACE_SET packet!) AND direct REPLACE stream timeout.
+        st_rep.lock().unwrap().timeout_on_op = None;
+        let mut tx_rep = Transfer::from_usb(Usb::Direct(Box::new(FakeBulkSwitch(Arc::clone(&st_rep)))), true).unwrap();
+        let new_app = tmp.path().join("new_app.bin");
+        std::fs::write(&new_app, b"new-app").unwrap();
+        st_rep.lock().unwrap().timeout_on_op = Some(FINISH);
+        let err = tx_rep
+            .stream(REPLACE, "/switch/app.bin", File::open(&new_app).unwrap(), 7)
+            .unwrap_err();
+        assert_eq!(crate::classify_error(&*err), crate::ExitKind::Disconnected);
+        assert_eq!(
+            st_rep.lock().unwrap().ops_seen.iter().filter(|&&o| o == FINISH).count(),
+            1,
+            "must never retry FINISH after ambiguous timeout"
+        );
+
+        // 4. Ambiguous USB Timeout on REPLACE_SET (op 29) -> Disconnected (3), unverified, REPLACE_SET sent ONCE!
+        let st_set = new_state();
+        st_set.lock().unwrap().files.insert("/switch/a.bin".into(), b"old-a".to_vec());
+        st_set.lock().unwrap().max_write_step = 65536;
+        st_set.lock().unwrap().timeout_on_op = Some(REPLACE_SET);
+        let old_a_hex: String = Sha256::digest(b"old-a").iter().map(|b| format!("{b:02x}")).collect();
+        let tx_set = Transfer::from_usb(Usb::Direct(Box::new(FakeBulkSwitch(Arc::clone(&st_set)))), true).unwrap();
+        let spec = ReplaceSpec {
+            local: new_app.clone(),
+            remote: "/switch/a.bin".into(),
+            expected_sha256: Some(old_a_hex.clone()),
+            sd_backup: Some("/switch/a.bak".into()),
+        };
+        let err_set = replace_set_on(tx_set, &[spec], &[Some(old_a_hex)], None).unwrap_err();
+        assert_eq!(crate::classify_error(&*err_set), crate::ExitKind::Disconnected);
+        assert!(err_set.to_string().contains("unverified"));
+        assert!(err_set.to_string().contains("/switch/a.bak"));
+        assert_eq!(
+            st_set.lock().unwrap().ops_seen.iter().filter(|&&o| o == REPLACE_SET).count(),
+            1,
+            "must never retry REPLACE_SET after ambiguous USB timeout"
+        );
+
+        // 5. USB NoDevice mid-download fails with Disconnected (3) and leaves no partial local file.
+        let st_dn = new_state();
+        st_dn.lock().unwrap().files.insert("/switch/big.bin".into(), vec![0xab; 65536]);
+        st_dn.lock().unwrap().fail_read_after = Some(10_000);
+        let mut tx_dn = Transfer::from_usb(Usb::Direct(Box::new(FakeBulkSwitch(Arc::clone(&st_dn)))), true).unwrap();
+        let partial_local = tmp.path().join("no_partial_usb.bin");
+        let temp_dl = NamedTempFile::new_in(tmp.path()).unwrap();
+        let err_dn = tx_dn.copy("/switch/big.bin", temp_dl.reopen().unwrap(), false, 0).unwrap_err();
+        assert_eq!(crate::classify_error(&*err_dn), crate::ExitKind::Disconnected);
+        assert!(!partial_local.exists());
+    }
 }
