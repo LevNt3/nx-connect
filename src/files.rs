@@ -801,9 +801,33 @@ impl SetBackend for TransferSetBackend<'_> {
         let (dir, name) = split_parent_name(remote);
         let want = fat_fold(name);
         let entries = self.0.list_dir(dir)?;
-        Ok(entries
+        if entries
             .iter()
-            .any(|e| e["name"].as_str().is_some_and(|n| fat_fold(n) == want)))
+            .any(|e| e["name"].as_str().is_some_and(|n| fat_fold(n) == want))
+        {
+            return Ok(true);
+        }
+        // On Horizon FAT32, fsDirRead (ls) can omit non-ASCII files that still exist on disk.
+        // Probe the exact path directly before uploading so we never miss a hidden backup.
+        if !remote.is_ascii() {
+            match self.0.control(HASH, 0, remote.as_bytes()) {
+                Ok(body) => {
+                    if body.first() == Some(&0) {
+                        let _ = self.0.control(ABORT, 0, &[]);
+                    }
+                    return Ok(true);
+                }
+                Err(e) if crate::classify_error(&*e) == crate::ExitKind::NotFound => {
+                    return Ok(false);
+                }
+                Err(e) if e.to_string().contains("invalid SD path or transfer state") => {
+                    // Valid path returning INVALID on HASH indicates an existing directory.
+                    return Ok(true);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(false)
     }
     fn backup_to_host(&mut self, remote: &str) -> HostResult<PathBuf> {
         let current = NamedTempFile::new()?;
@@ -1875,5 +1899,189 @@ mod tests {
             spec("/switch/peak/straße.bin", Some("/switch/peak/straße.bak")),
         ])
         .is_ok());
+    }
+
+    #[test]
+    fn sd_exists_detects_non_ascii_backup_hidden_from_ls_without_uploading() {
+        use crate::lan::LanLink;
+        use std::net::{Ipv4Addr, TcpListener};
+        use std::sync::{Arc, Mutex};
+
+        // Simulates Horizon FW 23.6.0 FAT32: LIST returns empty [] even when /switch/café.bak
+        // (multi-slice file) or /switch/café.dir (directory) exists on disk, while HASH sees them.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ops = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let ops_c = Arc::clone(&ops);
+        let live_bytes = b"live-payload".to_vec();
+        let live_sha = Sha256::digest(&live_bytes).to_vec();
+        let live_hex: String = live_sha.iter().map(|b| format!("{b:02x}")).collect();
+
+        let srv = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut s, _) = listener.accept().unwrap();
+                let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+                let mut hdr = Vec::new();
+                let mut b = [0u8; 1];
+                while !hdr.ends_with(b"\r\n\r\n") {
+                    s.read_exact(&mut b).unwrap();
+                    hdr.push(b[0]);
+                }
+                s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").unwrap();
+                let mut staged_uploads: Vec<String> = Vec::new();
+                loop {
+                    let mut lbuf = [0u8; 4];
+                    if s.read_exact(&mut lbuf).is_err() {
+                        break;
+                    }
+                    let flen = u32::from_le_bytes(lbuf) as usize;
+                    let mut req = vec![0u8; flen];
+                    if s.read_exact(&mut req).is_err() {
+                        break;
+                    }
+                    if flen == 16 && &req[..8] == b"NXSTAT01" {
+                        let mut rep = [0u8; 24];
+                        rep[..16].copy_from_slice(&req[..16]);
+                        rep[16..24].copy_from_slice(&[3, 23, 6, 0, 100, 2, 1, 11]);
+                        s.write_all(&24u32.to_le_bytes()).unwrap();
+                        s.write_all(&rep).unwrap();
+                        continue;
+                    }
+                    let op = req[28];
+                    ops_c.lock().unwrap().push(op);
+                    let len = u32::from_le_bytes(req[24..28].try_into().unwrap()) as usize;
+                    let size = u64::from_le_bytes(req[16..24].try_into().unwrap());
+                    let data = &req[32..32 + len];
+                    let send_reply = |s: &mut std::net::TcpStream, rc: u32, body: &[u8]| {
+                        let mut rep = Vec::with_capacity(24 + body.len() + 1);
+                        rep.extend_from_slice(&req[..16]);
+                        rep.extend_from_slice(&rc.to_le_bytes());
+                        rep.extend_from_slice(&(body.len() as u32).to_le_bytes());
+                        rep.extend_from_slice(body);
+                        if rep.len().is_multiple_of(64) {
+                            rep.push(0);
+                        }
+                        s.write_all(&(rep.len() as u32).to_le_bytes()).unwrap();
+                        s.write_all(&rep).unwrap();
+                    };
+                    match op {
+                        x if x == Action::List as u8 => {
+                            // Horizon fsDirRead hides non-ASCII files -> empty directory listing.
+                            send_reply(&mut s, 0, &[]);
+                        }
+                        HASH => {
+                            let path = std::str::from_utf8(data).unwrap_or("");
+                            if path == "/switch/live.bin" {
+                                let mut body = vec![1u8];
+                                body.extend_from_slice(&(live_bytes.len() as u64).to_le_bytes());
+                                body.extend_from_slice(&(live_bytes.len() as u64).to_le_bytes());
+                                body.extend_from_slice(&live_sha);
+                                send_reply(&mut s, 0, &body);
+                            } else if path == "/switch/café.bak" {
+                                // Hidden multi-slice file: done=0 -> host must ABORT immediately.
+                                let mut body = vec![0u8];
+                                body.extend_from_slice(&(16u64 * 1024 * 1024).to_le_bytes());
+                                body.extend_from_slice(&(32u64 * 1024 * 1024).to_le_bytes());
+                                send_reply(&mut s, 0, &body);
+                            } else if path == "/switch/café.dir" {
+                                // Existing directory at backup path -> HASH returns INVALID.
+                                send_reply(&mut s, 0xff000001, &[]);
+                            } else if staged_uploads.iter().any(|p| p == path) {
+                                let mut body = vec![1u8];
+                                body.extend_from_slice(&9u64.to_le_bytes());
+                                body.extend_from_slice(&9u64.to_le_bytes());
+                                body.extend_from_slice(&Sha256::digest(b"new-bytes"));
+                                send_reply(&mut s, 0, &body);
+                            } else {
+                                // Horizon 0x202 for missing or unsupported non-ASCII path (e.g. CAFÉ.bak).
+                                send_reply(&mut s, 0x202, &[]);
+                            }
+                        }
+                        PUT => {
+                            let path = std::str::from_utf8(data).unwrap().to_string();
+                            send_reply(&mut s, 0, &size.to_le_bytes());
+                            let mut buf = vec![0u8; size as usize];
+                            s.read_exact(&mut buf).unwrap();
+                            staged_uploads.push(path);
+                        }
+                        FINISH | ABORT => send_reply(&mut s, 0, &[]),
+                        x if x == Action::Remove as u8 => {
+                            let path = std::str::from_utf8(data).unwrap();
+                            staged_uploads.retain(|p| p != path);
+                            send_reply(&mut s, 0, &[]);
+                        }
+                        REPLACE_SET => {
+                            // Simulate Horizon returning 0x202 on unsupported non-ASCII backup name (CAFÉ.bak).
+                            send_reply(&mut s, 0x202, &[]);
+                        }
+                        _ => send_reply(&mut s, 0xff000001, &[]),
+                    }
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let local_new = tmp.path().join("new.bin");
+        std::fs::write(&local_new, b"new-bytes").unwrap();
+        let connect_mock = || {
+            Transfer::from_usb(
+                Usb::Lan(LanLink::connect(Ipv4Addr::LOCALHOST, port, "hidden-test-tok1").unwrap()),
+                true,
+            )
+            .unwrap()
+        };
+
+        // 1. Hidden non-ASCII multi-slice backup file is caught via HASH+ABORT before any PUT.
+        {
+            let spec = ReplaceSpec {
+                local: local_new.clone(),
+                remote: "/switch/live.bin".into(),
+                expected_sha256: Some(live_hex.clone()),
+                sd_backup: Some("/switch/café.bak".into()),
+            };
+            let err = replace_set_on(connect_mock(), &[spec], &[Some(live_hex.clone())], None).unwrap_err();
+            assert_eq!(crate::classify_error(&*err), crate::ExitKind::Refused);
+            assert!(err.to_string().contains("already exists"));
+        }
+        {
+            let seen = ops.lock().unwrap();
+            assert!(seen.contains(&ABORT), "multi-slice probe must ABORT cleanly");
+            assert!(!seen.contains(&PUT), "must not upload when hidden backup exists");
+            assert!(!seen.contains(&REPLACE_SET));
+        }
+
+        // 2. Hidden non-ASCII directory at backup path is caught before any PUT.
+        ops.lock().unwrap().clear();
+        {
+            let spec = ReplaceSpec {
+                local: local_new.clone(),
+                remote: "/switch/live.bin".into(),
+                expected_sha256: Some(live_hex.clone()),
+                sd_backup: Some("/switch/café.dir".into()),
+            };
+            let err = replace_set_on(connect_mock(), &[spec], &[Some(live_hex.clone())], None).unwrap_err();
+            assert_eq!(crate::classify_error(&*err), crate::ExitKind::Refused);
+            assert!(err.to_string().contains("already exists"));
+        }
+        assert!(!ops.lock().unwrap().contains(&PUT));
+
+        // 3. Unsupported non-ASCII backup name returning 0x202 at REPLACE_SET cleans up staged file
+        //    and reports rollback with ExitKind::NotFound (matches real Horizon FW 23.6.0 behavior).
+        ops.lock().unwrap().clear();
+        {
+            let spec = ReplaceSpec {
+                local: local_new.clone(),
+                remote: "/switch/live.bin".into(),
+                expected_sha256: Some(live_hex.clone()),
+                sd_backup: Some("/switch/CAFÉ.bak".into()),
+            };
+            let err = replace_set_on(connect_mock(), &[spec], &[Some(live_hex)], None).unwrap_err();
+            assert_eq!(crate::classify_error(&*err), crate::ExitKind::NotFound);
+            assert!(err.to_string().contains("Swap rolled back; original files remain in place"));
+        }
+        assert!(ops.lock().unwrap().contains(&(Action::Remove as u8)));
+
+        srv.join().unwrap();
     }
 }

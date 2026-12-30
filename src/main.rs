@@ -103,12 +103,33 @@ pub(crate) fn wrap_error(
     NxError::new(classify_error(&*err), message)
 }
 
+const NON_ASCII_0X202_HINT: &str = " (Horizon FAT32 also returns 0x202 for unsupported non-ASCII characters or case variants; prefer ASCII SD paths and verify exact paths with hash)";
+
+fn target_has_non_ascii_sd_path(op: &str, target: &str) -> bool {
+    let sd = match op {
+        "push" => target.rsplit_once(" -> ").map_or(target, |(_, r)| r),
+        "pull" => target.split_once(" -> ").map_or(target, |(r, _)| r),
+        "ls" | "hash" | "mkdir" | "mv" | "rm" | "replace" | "replace-set" => target,
+        _ => return false,
+    };
+    !sd.is_ascii()
+}
+
 fn with_cmd_context<T>(op: &str, target: Option<&str>, res: HostResult<T>) -> HostResult<T> {
     res.map_err(|e| {
         let kind = classify_error(&*e);
+        let raw = e.to_string();
+        let hint = if kind == ExitKind::NotFound
+            && raw.contains("SD path not found")
+            && target.is_some_and(|t| target_has_non_ascii_sd_path(op, t))
+        {
+            NON_ASCII_0X202_HINT
+        } else {
+            ""
+        };
         let msg = match target {
-            Some(t) => format!("{op} {t}: {e}"),
-            None => format!("{op}: {e}"),
+            Some(t) => format!("{op} {t}: {raw}{hint}"),
+            None => format!("{op}: {raw}{hint}"),
         };
         NxError::new(kind, msg)
     })
@@ -1434,6 +1455,36 @@ mod tests {
         let missing = with_cmd_context("ls", Some("/nope"), Err::<(), _>(NxError::not_found("SD path not found"))).unwrap_err();
         assert_eq!(classify_error(&*missing), ExitKind::NotFound);
         assert_eq!(missing.to_string(), "ls /nope: SD path not found");
+
+        // Non-ASCII SD 0x202 includes the Horizon FAT32 hint; local-only non-ASCII or local IO error does not.
+        let non_ascii_sd = with_cmd_context(
+            "push",
+            Some("/tmp/local.bin -> /switch/日本語.bin"),
+            Err::<(), _>(NxError::not_found("SD path not found")),
+        )
+        .unwrap_err();
+        assert_eq!(classify_error(&*non_ascii_sd), ExitKind::NotFound);
+        assert!(non_ascii_sd.to_string().contains("Horizon FAT32 also returns 0x202"));
+
+        let non_ascii_local_only = with_cmd_context(
+            "push",
+            Some("/tmp/café/local.bin -> /switch/ascii.bin"),
+            Err::<(), _>(NxError::not_found("SD path not found")),
+        )
+        .unwrap_err();
+        assert_eq!(
+            non_ascii_local_only.to_string(),
+            "push /tmp/café/local.bin -> /switch/ascii.bin: SD path not found"
+        );
+
+        let local_io_missing = with_cmd_context(
+            "push",
+            Some("/tmp/gone -> /switch/日本語.bin"),
+            Err::<(), _>(Box::new(std::io::Error::new(std::io::ErrorKind::NotFound, "no such file"))),
+        )
+        .unwrap_err();
+        assert_eq!(classify_error(&*local_io_missing), ExitKind::NotFound);
+        assert!(!local_io_missing.to_string().contains("Horizon FAT32"));
 
         let refused = with_cmd_context("replace", Some("/atmosphere/package3"), Err::<(), _>(NxError::refused("protected SD path"))).unwrap_err();
         assert_eq!(classify_error(&*refused), ExitKind::Refused);
