@@ -372,8 +372,9 @@ impl Usb {
                     }
                     if req.starts_with(b"NXFILE03") && got >= 24 && reply[..16] == req[..16] {
                         let body_len = u32::from_le_bytes(reply[20..24].try_into()?) as usize;
-                        if body_len <= reply.len().saturating_sub(24) {
-                            let expected = 24 + body_len + usize::from((24 + body_len).is_multiple_of(64));
+                        let total = 24usize.saturating_add(body_len);
+                        let expected = total.saturating_add(usize::from(total.is_multiple_of(64)));
+                        if expected <= reply.len() {
                             while got < expected {
                                 let rem = timeout.saturating_sub(start.elapsed());
                                 if rem.is_zero() {
@@ -419,7 +420,7 @@ impl Usb {
                                     ));
                                 }
                             }
-                            Err(rusb::Error::NoDevice | rusb::Error::Io | rusb::Error::Pipe) => {
+                            Err(rusb::Error::NoDevice | rusb::Error::Io | rusb::Error::Pipe | rusb::Error::NotFound) => {
                                 return Err(e);
                             }
                             Err(_) => break,
@@ -964,8 +965,10 @@ where
     loop {
         match probe() {
             Ok(mut st) if st["connected"] == true => {
-                // If the module reports home_ready=false right after boot, keep waiting.
-                if st.get("home_ready").and_then(Value::as_bool) == Some(false) {
+                // Keep waiting if home_ready is false, or if proto 11 SYS_INFO was BUSY during startup unlock.
+                let waiting_for_home = st.get("home_ready").and_then(Value::as_bool) == Some(false)
+                    || (st["sys_info"] == true && st.get("home_ready").is_none());
+                if waiting_for_home {
                     stable_since = None;
                 } else {
                     let since = *stable_since.get_or_insert_with(Instant::now);
@@ -1128,20 +1131,12 @@ async fn run() -> HostResult<()> {
             println!("{}", with_cmd_context("lan-host", Some(host), lan::lan_set_host(host))?)
         }
         [cmd] if cmd == "boot-entries" => println!("{}", with_cmd_context("boot-entries", None, dev::boot_entries())?),
-        [cmd, yes] if cmd == "reboot" && yes == "--yes" => {
-            println!("{}", with_cmd_context("reboot", None, dev::reboot(None, true))?)
-        }
-        [cmd, yes, flag] if cmd == "reboot" && yes == "--yes" && flag == "--no-unlock" => {
-            println!("{}", with_cmd_context("reboot", None, dev::reboot(None, false))?)
-        }
-        [cmd, yes, target] if cmd == "reboot" && yes == "--yes" => {
-            println!("{}", with_cmd_context("reboot", Some(target), dev::reboot(Some(target), true))?)
-        }
-        [cmd, yes, flag, target] if cmd == "reboot" && yes == "--yes" && flag == "--no-unlock" => {
-            println!("{}", with_cmd_context("reboot", Some(target), dev::reboot(Some(target), false))?)
-        }
-        [cmd, yes, target, flag] if cmd == "reboot" && yes == "--yes" && flag == "--no-unlock" => {
-            println!("{}", with_cmd_context("reboot", Some(target), dev::reboot(Some(target), false))?)
+        [cmd, rest @ ..] if cmd == "reboot" => {
+            let (target, auto_unlock) = parse_reboot_args(rest)?;
+            println!(
+                "{}",
+                with_cmd_context("reboot", target.as_deref(), dev::reboot(target.as_deref(), auto_unlock))?
+            )
         }
         [cmd, path] if cmd == "update" => {
             println!("{}", with_cmd_context("update", Some(path), dev::update(path.as_ref()))?)
@@ -1340,6 +1335,27 @@ fn extract_yes(args: &[String]) -> (bool, Vec<String>) {
     (yes, pos)
 }
 
+fn parse_reboot_args(args: &[String]) -> HostResult<(Option<String>, bool)> {
+    let mut yes = false;
+    let mut auto_unlock = true;
+    let mut pos = Vec::new();
+    for a in args {
+        match a.as_str() {
+            "--yes" => yes = true,
+            "--no-unlock" => auto_unlock = false,
+            s if s.starts_with('-') => return Err(NxError::usage(format!("unknown option for reboot: {s}"))),
+            _ => pos.push(a.clone()),
+        }
+    }
+    if !yes {
+        return Err(NxError::refused("reboot requires --yes"));
+    }
+    if pos.len() > 1 {
+        return Err(NxError::usage("usage: nx-connect reboot --yes [--no-unlock] [TARGET]"));
+    }
+    Ok((pos.into_iter().next(), auto_unlock))
+}
+
 fn parse_replace_args(args: &[String]) -> HostResult<(files::ReplaceSpec, files::WritePolicy)> {
     let (policy, args) = extract_policy_flags(args, true, true)?;
     let mut yes = false;
@@ -1352,10 +1368,16 @@ fn parse_replace_args(args: &[String]) -> HostResult<(files::ReplaceSpec, files:
             "--yes" => yes = true,
             "--expect-sha256" => {
                 i += 1;
+                if expected_sha256.is_some() {
+                    return Err(NxError::usage("duplicate --expect-sha256"));
+                }
                 expected_sha256 = Some(args.get(i).ok_or_else(|| NxError::usage("missing value for --expect-sha256"))?.clone());
             }
             "--sd-backup" => {
                 i += 1;
+                if sd_backup.is_some() {
+                    return Err(NxError::usage("duplicate --sd-backup"));
+                }
                 sd_backup = Some(args.get(i).ok_or_else(|| NxError::usage("missing value for --sd-backup"))?.clone());
             }
             s if s.starts_with('-') => return Err(NxError::usage(format!("unknown option for replace: {s}"))),
@@ -1403,12 +1425,18 @@ fn parse_replace_set_args(args: &[String]) -> HostResult<(Vec<files::ReplaceSpec
                 i += 1;
                 let val = args.get(i).ok_or_else(|| NxError::usage("missing value for --expect-sha256"))?.clone();
                 let cur = specs.last_mut().ok_or_else(|| NxError::usage("--expect-sha256 must follow --file LOCAL /SD"))?;
+                if cur.expected_sha256.is_some() {
+                    return Err(NxError::usage("duplicate --expect-sha256 for the same --file entry"));
+                }
                 cur.expected_sha256 = Some(val);
             }
             "--sd-backup" => {
                 i += 1;
                 let val = args.get(i).ok_or_else(|| NxError::usage("missing value for --sd-backup"))?.clone();
                 let cur = specs.last_mut().ok_or_else(|| NxError::usage("--sd-backup must follow --file LOCAL /SD"))?;
+                if cur.sd_backup.is_some() {
+                    return Err(NxError::usage("duplicate --sd-backup for the same --file entry"));
+                }
                 cur.sd_backup = Some(val);
             }
             other => return Err(NxError::usage(format!("unexpected argument for replace-set: {other}"))),
@@ -1539,6 +1567,43 @@ mod tests {
         assert_eq!(set[1].sd_backup, None);
         assert_eq!(set_pol.limit_rate, Some(2 * 1024 * 1024));
         assert!(parse_replace_set_args(&s(&["--yes"])).is_err());
+
+        // Duplicate --expect-sha256 / --sd-backup on the same entry are rejected as usage errors.
+        let dup_rep = parse_replace_args(&s(&[
+            "--yes",
+            "--expect-sha256",
+            &"a".repeat(64),
+            "--expect-sha256",
+            &"b".repeat(64),
+            "local.bin",
+            "/switch/a.bin",
+        ]))
+        .unwrap_err();
+        assert_eq!(classify_error(&*dup_rep), ExitKind::Usage);
+        let dup_set = parse_replace_set_args(&s(&[
+            "--yes",
+            "--file",
+            "a.bin",
+            "/switch/a.bin",
+            "--sd-backup",
+            "/switch/a.bak",
+            "--sd-backup",
+            "/switch/b.bak",
+        ]))
+        .unwrap_err();
+        assert_eq!(classify_error(&*dup_set), ExitKind::Usage);
+
+        // Reboot requires --yes (Refused = 5) and accepts --no-unlock in any order.
+        let no_yes = parse_reboot_args(&s(&["Atmosphere"])).unwrap_err();
+        assert_eq!(classify_error(&*no_yes), ExitKind::Refused);
+        assert_eq!(
+            parse_reboot_args(&s(&["--no-unlock", "--yes", "hekate"])).unwrap(),
+            (Some("hekate".into()), false)
+        );
+        assert_eq!(
+            parse_reboot_args(&s(&["--yes"])).unwrap(),
+            (None, true)
+        );
     }
 
     #[test]
@@ -1642,6 +1707,26 @@ mod tests {
         .unwrap();
         assert_eq!(v033["connected"], true);
         assert!(v033.get("home_ready").is_none());
+
+        // Proto 11 while SYS_INFO returns BUSY (sys_info=true, home_ready omitted) keeps waiting.
+        let mut busy_step = 0usize;
+        let proto11 = wait_for_ready(
+            Duration::from_secs(1),
+            Duration::from_millis(10),
+            Duration::from_millis(5),
+            || {
+                busy_step += 1;
+                if busy_step <= 2 {
+                    Ok(json!({"connected": true, "sys_info": true}))
+                } else {
+                    Ok(json!({"connected": true, "sys_info": true, "home_ready": true}))
+                }
+            },
+            std::thread::sleep,
+        )
+        .unwrap();
+        assert_eq!(proto11["home_ready"], true);
+        assert!(busy_step >= 3);
     }
 
     #[test]
@@ -1796,6 +1881,19 @@ mod tests {
             classify_error(&*usb_zlp.recv_exact(&mut exact, Duration::from_secs(1)).unwrap_err()),
             ExitKind::Disconnected
         );
+
+        // 4. Malformed NXFILE03 body_len=4072 (24+4072+pad=4097 > 4096) does not loop on a 0-byte slice.
+        let mut bad4096 = vec![0u8; 4096];
+        bad4096[..16].copy_from_slice(&req[..16]);
+        bad4096[20..24].copy_from_slice(&4072u32.to_le_bytes());
+        let usb_bad = Usb::Direct(Box::new(ScriptedBulk {
+            max_write: 64,
+            reads: Mutex::new(VecDeque::from([Ok(bad4096)])),
+            writes: Arc::new(Mutex::new(Vec::new())),
+            fail_write: Mutex::new(None),
+        }));
+        let got_bad = usb_bad.exchange(&req, &mut out, Duration::from_secs(1)).unwrap();
+        assert_eq!(got_bad, 4096);
     }
 
     #[test]

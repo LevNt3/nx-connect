@@ -240,7 +240,9 @@ fn unlock_loop<I: UnlockIo, S: FnMut(Duration)>(
                 // Reset streaks on any drop so a reconnect never acts on stale frames.
                 lock_streak = 0;
                 home_streak = 0;
-                let _ = io.reconnect();
+                if classify_error(&*e) == ExitKind::Disconnected {
+                    let _ = io.reconnect();
+                }
                 sleep(poll);
                 continue;
             }
@@ -267,7 +269,9 @@ fn unlock_loop<I: UnlockIo, S: FnMut(Duration)>(
                             }
                             Ok(_) => {}
                             Err(e) if wait && is_transient_unlock_err(&*e) => {
-                                let _ = io.reconnect();
+                                if classify_error(&*e) == ExitKind::Disconnected {
+                                    let _ = io.reconnect();
+                                }
                             }
                             Err(_) => break,
                         }
@@ -867,22 +871,61 @@ fn can_unlock(cfg: &BootConfig, plan: &RebootPlan) -> bool {
     })
 }
 
-fn check_boot_unlock(mut tx: Transfer) -> HostResult<Value> {
+trait BootUnlockIo {
+    fn boot_input(&mut self) -> HostResult<u8>;
+    fn check_home(&mut self) -> HostResult<bool>;
+    fn reconnect(&mut self) -> HostResult<()>;
+}
+
+struct LiveBootUnlockIo(Option<Transfer>);
+
+impl LiveBootUnlockIo {
+    fn conn(&mut self) -> HostResult<&mut Transfer> {
+        if self.0.is_none() {
+            self.0 = Some(open()?);
+        }
+        Ok(self.0.as_mut().unwrap())
+    }
+}
+
+impl BootUnlockIo for LiveBootUnlockIo {
+    fn boot_input(&mut self) -> HostResult<u8> {
+        let rep = self.conn()?.control(BOOT_INPUT, 0, &[])?;
+        let [p] = rep[..] else {
+            return Err("invalid boot input report".into());
+        };
+        Ok(p)
+    }
+    fn check_home(&mut self) -> HostResult<bool> {
+        let jpg = screenshot_on(self.conn()?)?;
+        Ok(classify_jpeg(&jpg)? == ScreenKind::Home)
+    }
+    fn reconnect(&mut self) -> HostResult<()> {
+        // Release the claimed USB interface before reopening so connect_usb() does not contend with itself.
+        self.0 = None;
+        self.0 = Some(open()?);
+        Ok(())
+    }
+}
+
+fn check_boot_unlock_loop<I: BootUnlockIo, S: FnMut(Duration)>(
+    io: &mut I,
+    boot_timeout: Duration,
+    home_timeout: Duration,
+    retry_timeout: Duration,
+    poll: Duration,
+    mut sleep: S,
+) -> HostResult<Value> {
     // USB can be back well before the unlock ends and may drop briefly once during boot.
     // BOOT_INPUT and screenshot are read-only; the module owns all input for this reboot.
-    let deadline = Instant::now() + Duration::from_secs(45);
+    let deadline = Instant::now() + boot_timeout;
     let presses = loop {
-        match tx.control(BOOT_INPUT, 0, &[]).map(<[u8]>::to_vec) {
-            Ok(rep) => {
-                let [p] = rep[..] else {
-                    return Err("invalid boot input report".into());
-                };
-                break p;
-            }
+        match io.boot_input() {
+            Ok(p) => break p,
             Err(e) if is_transient_unlock_err(&*e) && Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(250));
-                if let Ok(next) = open() {
-                    tx = next;
+                sleep(poll);
+                if classify_error(&*e) == ExitKind::Disconnected {
+                    let _ = io.reconnect();
                 }
             }
             Err(e) => return Err(e),
@@ -890,23 +933,35 @@ fn check_boot_unlock(mut tx: Transfer) -> HostResult<Value> {
     };
     let start = Instant::now();
     loop {
-        let home = match screenshot_on(&mut tx) {
-            Ok(jpg) => classify_jpeg(&jpg)? == ScreenKind::Home,
-            Err(e) if is_transient_unlock_err(&*e) && start.elapsed() < Duration::from_secs(10) => {
-                std::thread::sleep(Duration::from_millis(250));
-                if let Ok(next) = open() {
-                    tx = next;
+        let home = match io.check_home() {
+            Ok(home) => home,
+            Err(e) if is_transient_unlock_err(&*e) && start.elapsed() < retry_timeout => {
+                sleep(poll);
+                if classify_error(&*e) == ExitKind::Disconnected {
+                    let _ = io.reconnect();
                 }
                 continue;
             }
             Err(e) => return Err(e),
         };
-        if home || start.elapsed() >= Duration::from_secs(5) {
+        if home || start.elapsed() >= home_timeout {
             return Ok(json!({"source":"sysmodule", "presses":presses,
                 "unlocked":home && presses == 4, "home_verified":home}));
         }
-        std::thread::sleep(Duration::from_millis(250));
+        sleep(poll);
     }
+}
+
+fn check_boot_unlock(tx: Transfer) -> HostResult<Value> {
+    let mut io = LiveBootUnlockIo(Some(tx));
+    check_boot_unlock_loop(
+        &mut io,
+        Duration::from_secs(45),
+        Duration::from_secs(5),
+        Duration::from_secs(10),
+        Duration::from_millis(250),
+        std::thread::sleep,
+    )
 }
 
 pub fn reboot(target: Option<&str>, auto_unlock: bool) -> HostResult<Value> {
@@ -1236,5 +1291,52 @@ payload=bootloader/payloads/uefi.bin
         let err3 = unlock_loop(&mut io3, false, Duration::from_secs(2), Duration::from_millis(1), |_| {}).unwrap_err();
         assert_eq!(classify_error(&*err3), ExitKind::Disconnected);
         assert_eq!(io3.reconnects, 0);
+    }
+
+    #[test]
+    fn boot_unlock_retries_busy_without_reconnecting_and_reconnects_on_drop() {
+        struct FakeBoot {
+            boot_steps: std::collections::VecDeque<HostResult<u8>>,
+            home_steps: std::collections::VecDeque<HostResult<bool>>,
+            reconnects: usize,
+        }
+        impl BootUnlockIo for FakeBoot {
+            fn boot_input(&mut self) -> HostResult<u8> {
+                self.boot_steps.pop_front().unwrap()
+            }
+            fn check_home(&mut self) -> HostResult<bool> {
+                self.home_steps.pop_front().unwrap()
+            }
+            fn reconnect(&mut self) -> HostResult<()> {
+                self.reconnects += 1;
+                Ok(())
+            }
+        }
+        let mut io = FakeBoot {
+            boot_steps: std::collections::VecDeque::from([
+                Err(crate::NxError::refused("an application, transfer or startup unlock is active")),
+                Err(Box::new(rusb::Error::NoDevice)),
+                Ok(4),
+            ]),
+            home_steps: std::collections::VecDeque::from([
+                Err(crate::NxError::refused("an application, transfer or startup unlock is active")),
+                Err(Box::new(rusb::Error::NoDevice)),
+                Ok(true),
+            ]),
+            reconnects: 0,
+        };
+        let res = check_boot_unlock_loop(
+            &mut io,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_millis(1),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(res["presses"], 4);
+        assert_eq!(res["unlocked"], true);
+        assert_eq!(res["home_verified"], true);
+        assert_eq!(io.reconnects, 2, "must reconnect on NoDevice only, not on startup unlock BUSY");
     }
 }

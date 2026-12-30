@@ -436,7 +436,7 @@ fn validate_path(remote: &str) -> HostResult<()> {
                 || s.chars().any(char::is_control)
         })
     {
-        return Err("use an absolute SD file path such as /switch/test.bin".into());
+        return Err(NxError::usage("use an absolute SD file path such as /switch/test.bin"));
     }
     Ok(())
 }
@@ -703,14 +703,14 @@ pub struct ReplaceSpec {
 
 pub fn validate_sha256_hex(s: &str) -> HostResult<String> {
     if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("expected SHA-256 must be 64 hex characters".into());
+        return Err(NxError::usage("expected SHA-256 must be 64 hex characters"));
     }
     Ok(s.to_ascii_lowercase())
 }
 
 fn build_replace_set_payload(items: &[(&str, &str, &str, bool)]) -> HostResult<Vec<u8>> {
     if items.is_empty() || items.len() > 8 {
-        return Err("replace-set requires between 1 and 8 files".into());
+        return Err(NxError::usage("replace-set requires between 1 and 8 files"));
     }
     let mut keep_mask = 0u8;
     let mut out = vec![items.len() as u8, 0];
@@ -725,7 +725,7 @@ fn build_replace_set_payload(items: &[(&str, &str, &str, bool)]) -> HostResult<V
     }
     out[1] = keep_mask;
     if out.len() > CONTROL_SIZE - 64 {
-        return Err("replace-set paths exceed control packet limit".into());
+        return Err(NxError::usage("replace-set paths exceed control packet limit"));
     }
     Ok(out)
 }
@@ -857,6 +857,33 @@ fn replace_set_with<B: SetBackend>(
     expected: &[Option<String>],
     tag: u64,
 ) -> HostResult<Value> {
+    // Build the commit payload before touching the Switch so oversized path sets never leave staged files.
+    let planned_staged: Vec<String> = (0..specs.len())
+        .map(|i| format!("/nx-connect-stage-{tag:016x}-{i}.part"))
+        .collect();
+    let backup_paths: Vec<String> = specs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            s.sd_backup
+                .clone()
+                .unwrap_or_else(|| format!("/nx-connect-old-{tag:016x}-{i}.old"))
+        })
+        .collect();
+    let triples: Vec<(&str, &str, &str, bool)> = specs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            (
+                s.remote.as_str(),
+                planned_staged[i].as_str(),
+                backup_paths[i].as_str(),
+                s.sd_backup.is_some(),
+            )
+        })
+        .collect();
+    let payload = build_replace_set_payload(&triples)?;
+
     // Snapshot every local file before touching the Switch.
     let mut snapshots = Vec::with_capacity(specs.len());
     for spec in specs {
@@ -892,7 +919,6 @@ fn replace_set_with<B: SetBackend>(
 
     // Stage and read-back hash every new file at the SD root before touching any live file.
     let mut staged_paths = Vec::with_capacity(specs.len());
-    let mut backup_paths = Vec::with_capacity(specs.len());
     let mut sizes = Vec::with_capacity(specs.len());
     let mut new_hashes = Vec::with_capacity(specs.len());
     let cleanup_staged = |backend: &mut B, staged: &[String]| -> String {
@@ -909,18 +935,14 @@ fn replace_set_with<B: SetBackend>(
         }
     };
     for (i, ((spec, (file, size, sha)), _)) in specs.iter().zip(snapshots).zip(expected).enumerate() {
-        let staged = format!("/nx-connect-stage-{tag:016x}-{i}.part");
-        let backup = spec
-            .sd_backup
-            .clone()
-            .unwrap_or_else(|| format!("/nx-connect-old-{tag:016x}-{i}.old"));
-        if let Err(e) = backend.upload_staged(&staged, file, size) {
+        let staged = &planned_staged[i];
+        if let Err(e) = backend.upload_staged(staged, file, size) {
             let note = cleanup_staged(backend, &staged_paths);
             let msg = format!("{e}. Staging failed; original files remain in place{note}");
             return Err(wrap_error(e, msg));
         }
         staged_paths.push(staged.clone());
-        match backend.hash_sd(&staged) {
+        match backend.hash_sd(staged) {
             Ok(v) if v["sha256"].as_str() == Some(sha.as_str()) => {}
             Ok(_) => {
                 let note = cleanup_staged(backend, &staged_paths);
@@ -936,24 +958,9 @@ fn replace_set_with<B: SetBackend>(
                 return Err(wrap_error(e, msg));
             }
         }
-        backup_paths.push(backup);
         sizes.push(size);
         new_hashes.push(sha);
     }
-
-    let triples: Vec<(&str, &str, &str, bool)> = specs
-        .iter()
-        .enumerate()
-        .map(|(i, s)| {
-            (
-                s.remote.as_str(),
-                staged_paths[i].as_str(),
-                backup_paths[i].as_str(),
-                s.sd_backup.is_some(),
-            )
-        })
-        .collect();
-    let payload = build_replace_set_payload(&triples)?;
 
     if let Err(e) = backend.commit_set(&payload) {
         let msg = e.to_string();
@@ -2381,5 +2388,65 @@ mod tests {
         let err_dn = tx_dn.copy("/switch/big.bin", temp_dl.reopen().unwrap(), false, 0).unwrap_err();
         assert_eq!(crate::classify_error(&*err_dn), crate::ExitKind::Disconnected);
         assert!(!partial_local.exists());
+    }
+
+    #[test]
+    fn validation_usage_codes_and_oversized_replace_set_preflight() {
+        assert_eq!(
+            crate::classify_error(&*validate_path("relative/path").unwrap_err()),
+            crate::ExitKind::Usage
+        );
+        assert_eq!(
+            crate::classify_error(&*validate_sha256_hex("not-hex").unwrap_err()),
+            crate::ExitKind::Usage
+        );
+
+        struct NeverTouchBackend {
+            calls: usize,
+        }
+        impl SetBackend for NeverTouchBackend {
+            fn hash_sd(&mut self, _: &str) -> HostResult<Value> {
+                self.calls += 1;
+                unreachable!("must fail before touching Switch")
+            }
+            fn sd_exists(&mut self, _: &str) -> HostResult<bool> {
+                self.calls += 1;
+                unreachable!()
+            }
+            fn backup_to_host(&mut self, _: &str) -> HostResult<PathBuf> {
+                self.calls += 1;
+                unreachable!()
+            }
+            fn upload_staged(&mut self, _: &str, _: File, _: u64) -> HostResult<Value> {
+                self.calls += 1;
+                unreachable!()
+            }
+            fn remove_sd(&mut self, _: &str) -> HostResult<()> {
+                self.calls += 1;
+                unreachable!()
+            }
+            fn commit_set(&mut self, _: &[u8]) -> HostResult<()> {
+                self.calls += 1;
+                unreachable!()
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("f.bin");
+        std::fs::write(&src, b"data").unwrap();
+        let seg = "a".repeat(200);
+        let specs: Vec<ReplaceSpec> = (0..8)
+            .map(|i| ReplaceSpec {
+                local: src.clone(),
+                remote: format!("/{seg}/{seg}/file-{i}.bin"),
+                expected_sha256: None,
+                sd_backup: Some(format!("/{seg}/{seg}/bak-{i}.bin")),
+            })
+            .collect();
+        let expected = vec![None; 8];
+        let mut backend = NeverTouchBackend { calls: 0 };
+        let err = replace_set_with(&mut backend, &specs, &expected, 1).unwrap_err();
+        assert_eq!(crate::classify_error(&*err), crate::ExitKind::Usage);
+        assert!(err.to_string().contains("control packet limit"));
+        assert_eq!(backend.calls, 0);
     }
 }
