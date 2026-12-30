@@ -95,11 +95,32 @@ impl RateLimiter {
     }
 }
 
+fn has_short_name_seg(seg: &str) -> bool {
+    seg.as_bytes()
+        .windows(2)
+        .any(|w| w[0] == b'~' && w[1].is_ascii_digit())
+}
+
 fn has_short_name(path: &str) -> bool {
-    path[1..].split('/').any(|seg| {
-        seg.split_once('~')
-            .is_some_and(|(_, n)| n.starts_with(|c: char| c.is_ascii_digit()))
-    })
+    path[1..].split('/').any(has_short_name_seg)
+}
+
+/// Conservative Unicode case-folding key for FAT/exFAT conflict checks (denylist/overlap).
+fn fat_fold(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\u{0130}' | '\u{0131}' => out.push('i'),
+            _ => {
+                for up in c.to_uppercase() {
+                    for lo in up.to_lowercase() {
+                        out.push(lo);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn check_under_dir(path: &str, raw_root: &str, allow_exact: bool) -> HostResult<()> {
@@ -114,12 +135,22 @@ fn check_under_dir(path: &str, raw_root: &str, allow_exact: bool) -> HostResult<
             "SD path {path} is not allowed under write restriction {root}"
         )));
     }
+    // Fail closed on non-ASCII prefixes: ASCII folds identically on every FAT/exFAT volume,
+    // while non-ASCII folding depends on the card's up-case table, so non-ASCII prefix chars
+    // must match exact code points. Legitimate non-ASCII names inside the folder stay allowed.
     let p = path.to_ascii_lowercase();
     let r = root.to_ascii_lowercase();
     let ok = p.starts_with(&format!("{r}/")) || (allow_exact && p == r);
     if !ok {
+        let pf = fat_fold(path);
+        let rf = fat_fold(root);
+        let hint = if pf.starts_with(&format!("{rf}/")) || (allow_exact && pf == rf) {
+            " (non-ASCII allowlist prefixes require exact case and normalization)"
+        } else {
+            ""
+        };
         return Err(NxError::refused(format!(
-            "SD path {path} is outside allowed write folder {root}"
+            "SD path {path} is outside allowed write folder {root}{hint}"
         )));
     }
     Ok(())
@@ -399,6 +430,7 @@ fn validate_path(remote: &str) -> HostResult<()> {
         || remote.len() > 768
         || remote[1..].split('/').any(|s| {
             s.is_empty()
+                || s.encode_utf16().count() > 255
                 || s.ends_with(['.', ' '])
                 || s.contains(['\\', ':', '*', '?', '"', '<', '>', '|'])
                 || s.chars().any(char::is_control)
@@ -653,8 +685,8 @@ fn replaceable(remote: &str) -> bool {
     let path = remote.to_ascii_lowercase();
     let under = |root: &str| path == root || path.starts_with(&format!("{root}/"));
     let top = path[1..].split('/').next().unwrap_or_default();
-    // FAT also accepts short names, so /ATMOSP~1 is /atmosphere.
-    let short = top.split_once('~').is_some_and(|(_, n)| n.starts_with(|c: char| c.is_ascii_digit()));
+    // FAT also accepts short names, so /ATMOSP~1 or /a~b~1 is ambiguous at the root.
+    let short = has_short_name_seg(top);
     ["/switchroot", "/bootloader/ini", "/efi"].into_iter().any(under)
         || !short && !["/atmosphere", "/bootloader", "/emummc", "/nintendo", "/payload.bin", "/hbmenu.nro"]
             .into_iter()
@@ -720,13 +752,13 @@ fn validate_set_specs(specs: &[ReplaceSpec]) -> HostResult<Vec<Option<String>>> 
                 "FAT short-name alias is not allowed in replace-set: {path}"
             )));
         }
-        let low = path.to_ascii_lowercase();
-        if seen.iter().any(|prev| paths_overlap_fat(prev, &low)) {
+        let folded = fat_fold(path);
+        if seen.iter().any(|prev| paths_overlap_fat(prev, &folded)) {
             return Err(NxError::refused(format!(
                 "overlapping SD path in replace-set: {path}"
             )));
         }
-        seen.push(low);
+        seen.push(folded);
         Ok(())
     };
     for spec in specs {
@@ -767,12 +799,11 @@ impl SetBackend for TransferSetBackend<'_> {
     }
     fn sd_exists(&mut self, remote: &str) -> HostResult<bool> {
         let (dir, name) = split_parent_name(remote);
+        let want = fat_fold(name);
         let entries = self.0.list_dir(dir)?;
-        Ok(entries.iter().any(|e| {
-            e["name"]
-                .as_str()
-                .is_some_and(|n| n.eq_ignore_ascii_case(name))
-        }))
+        Ok(entries
+            .iter()
+            .any(|e| e["name"].as_str().is_some_and(|n| fat_fold(n) == want)))
     }
     fn backup_to_host(&mut self, remote: &str) -> HostResult<PathBuf> {
         let current = NamedTempFile::new()?;
@@ -1298,7 +1329,8 @@ mod tests {
                 Ok(json!({"sd_path": remote, "bytes": data.len(), "sha256": Self::hex(data)}))
             }
             fn sd_exists(&mut self, remote: &str) -> HostResult<bool> {
-                Ok(self.files.keys().any(|k| k.eq_ignore_ascii_case(remote)))
+                let want = fat_fold(remote);
+                Ok(self.files.keys().any(|k| fat_fold(k) == want))
             }
             fn backup_to_host(&mut self, remote: &str) -> HostResult<PathBuf> {
                 Ok(PathBuf::from(format!("/tmp/fake-backup-{}", remote.trim_start_matches('/'))))
@@ -1397,6 +1429,21 @@ mod tests {
         assert_eq!(sd.uploads, 0);
         assert_eq!(sd.files["/switch/peak/code.apk.bak"], b"keep-me");
 
+        // 2b. Existing SD backup differing only in non-ASCII case changes nothing and uploads nothing.
+        let mut sd = make_sd();
+        sd.files.insert("/switch/peak/café.bak".into(), b"keep-intl".to_vec());
+        let intl_specs = vec![ReplaceSpec {
+            local: new_lib.clone(),
+            remote: "/switch/peak/libil2cpp.so".into(),
+            expected_sha256: Some(old_lib_sha.clone()),
+            sd_backup: Some("/switch/peak/CAFÉ.bak".into()),
+        }];
+        let intl_exp = validate_set_specs(&intl_specs).unwrap();
+        let err = replace_set_with(&mut sd, &intl_specs, &intl_exp, 20).unwrap_err();
+        assert!(err.to_string().contains("already exists"));
+        assert_eq!(sd.uploads, 0);
+        assert_eq!(sd.files["/switch/peak/café.bak"], b"keep-intl");
+
         // 3. Disconnect during second upload cleans up first staged file and keeps originals.
         let mut sd = make_sd();
         sd.fail_upload_on = Some(2);
@@ -1448,23 +1495,46 @@ mod tests {
 
     #[test]
     fn allow_dir_restricts_writes_and_blocks_traversal_and_short_names() {
-        // Inside allowed folder (case-insensitive for FAT32).
+        // Inside allowed folder (case-insensitive for ASCII FAT32; legitimate international names work).
         assert!(check_under_dir("/switch/peak/libil2cpp.so", "/switch/peak", false).is_ok());
         assert!(check_under_dir("/SWITCH/PEAK/sub/a.bin", "/switch/peak/", false).is_ok());
+        assert!(check_under_dir("/switch/peak/日本語.bin", "/switch/peak", false).is_ok());
+        assert!(check_under_dir("/switch/peak/café/árvíztűrő.bin", "/switch/peak", false).is_ok());
+        assert!(check_under_dir("/switch/peak/🎮.bin", "/switch/peak", false).is_ok());
+        assert!(check_under_dir("/SWITCH/café/données.bin", "/switch/café", false).is_ok());
         assert!(check_under_dir("/switch/peak", "/switch/peak", true).is_ok());
 
-        // Outside, sibling prefix, traversal, exact folder delete/move, short names, invalid roots.
+        // Outside, sibling prefix, traversal, exact folder delete/move, short names (incl. multi-tilde),
+        // non-ASCII prefix case/normalization mismatch (fail closed!), invalid roots.
         for bad in [
             "/switch/peak",           // exact folder refused when allow_exact=false
             "/switch/peak2/a.bin",    // sibling prefix must NOT match
             "/switch/other/a.bin",
             "/switch/peak/../other/a.bin",
             "/switch/PEAK~1/a.bin",
+            "/switch/peak/foo~bar~1.bin",
             "/atmosphere/package3",
         ] {
             let err = check_under_dir(bad, "/switch/peak", false).unwrap_err();
             assert_eq!(crate::classify_error(&*err), crate::ExitKind::Refused, "{bad}");
         }
+        // Fail closed on non-ASCII prefix case or NFC/NFD mismatch; explain why on case mismatch.
+        let non_ascii_case = check_under_dir("/switch/CAFÉ/a.bin", "/switch/café", false).unwrap_err();
+        assert_eq!(crate::classify_error(&*non_ascii_case), crate::ExitKind::Refused);
+        assert!(non_ascii_case.to_string().contains("non-ASCII allowlist prefixes"));
+        assert_eq!(
+            crate::classify_error(&*check_under_dir("/switch/cafe\u{0301}/a.bin", "/switch/café", false).unwrap_err()),
+            crate::ExitKind::Refused
+        );
+        assert_eq!(
+            crate::classify_error(&*check_under_dir("/switch/straße/a.bin", "/switch/strasse", false).unwrap_err()),
+            crate::ExitKind::Refused
+        );
+        assert!(!replaceable("/atm~x~1/package3"));
+        assert!(validate_path(&format!("/{}", "a".repeat(255))).is_ok());
+        assert!(validate_path(&format!("/{}", "a".repeat(256))).is_err());
+        assert!(validate_path(&format!("/{}", "🎮".repeat(127))).is_ok());
+        assert!(validate_path(&format!("/{}", "🎮".repeat(128))).is_err());
         assert!(check_under_dir("/switch/peak/a.bin", "/", false).is_err());
         assert!(check_under_dir("/switch/peak/a.bin", "/switch/../peak", false).is_err());
 
@@ -1759,15 +1829,50 @@ mod tests {
                 "FAT short-name alias in subdirectory",
                 vec![spec("/switch/peak/LIBIL2~1.SO", None)],
             ),
+            (
+                "multi-tilde FAT short-name alias",
+                vec![spec("/switch/peak/foo~bar~1.so", None)],
+            ),
+            (
+                "non-ASCII Latin-1 case alias across entries",
+                vec![spec("/switch/café/a.bin", None), spec("/switch/CAFÉ/a.bin", None)],
+            ),
+            (
+                "non-ASCII Hungarian Latin Ext-A case alias",
+                vec![spec("/switch/ő.bin", Some("/switch/Ő.bin"))],
+            ),
+            (
+                "non-ASCII Cyrillic case alias",
+                vec![spec("/switch/файл.bin", Some("/switch/ФАЙЛ.bin"))],
+            ),
+            (
+                "non-ASCII Greek final-sigma ancestor overlap",
+                vec![spec("/switch/ς", Some("/switch/Σ/sub.bak"))],
+            ),
+            (
+                "conservative sharp-s vs SS conflict",
+                vec![spec("/switch/straße.bin", None), spec("/switch/STRASSE.bin", None)],
+            ),
+            (
+                "Turkish dotted/dotless I conflict",
+                vec![spec("/switch/İstanbul.bin", None), spec("/switch/istanbul.bin", None)],
+            ),
+            (
+                "Kelvin sign vs K conflict",
+                vec![spec("/switch/\u{212a}.bin", Some("/switch/k.bin"))],
+            ),
         ];
         for (label, specs) in cases {
             let err = validate_set_specs(specs).unwrap_err();
             assert_eq!(crate::classify_error(&*err), crate::ExitKind::Refused, "{label}");
         }
-        // Distinct sibling prefix must still be allowed.
+        // Distinct sibling prefix and distinct legitimate international names must stay allowed.
         assert!(validate_set_specs(&[
             spec("/switch/peak/a", Some("/switch/peak/a.bak")),
             spec("/switch/peak/a2", Some("/switch/peak/a2.bak")),
+            spec("/switch/peak/árvíztűrő.bin", Some("/switch/peak/árvíztűrő.bak")),
+            spec("/switch/peak/日本語.bin", Some("/switch/peak/日本語.bak")),
+            spec("/switch/peak/straße.bin", Some("/switch/peak/straße.bak")),
         ])
         .is_ok());
     }

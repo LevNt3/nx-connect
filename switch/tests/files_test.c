@@ -400,6 +400,50 @@ static void replace_set_tests(void) {
         "/set_lib.so", "/nx-stage-0.part", "/switch/LIBIL2~1.BAK",
     };
     CHECK(run_replace_set(1, 1, bad_short) == INVALID && renames == 0);
+    const char *bad_multi_tilde[] = {
+        "/set_lib.so", "/nx-stage-0.part", "/switch/foo~bar~1.bak",
+    };
+    CHECK(run_replace_set(1, 1, bad_multi_tilde) == INVALID && renames == 0);
+
+    // Non-ASCII FAT/exFAT case aliases (Latin-1, Hungarian Latin Ext-A, Greek, Cyrillic, ancestor).
+    const char *bad_latin1[] = {
+        "/caf\xc3\xa9.bin", "/nx-stage-0.part", "/CAF\xc3\x89.bin",
+    };
+    CHECK(run_replace_set(1, 1, bad_latin1) == INVALID && renames == 0);
+    const char *bad_hungarian[] = {
+        "/\xc5\x91.bin", "/nx-stage-0.part", "/set_lib.bak",
+        "/\xc5\x90.bin", "/nx-stage-1.part", "/set_code.bak",
+    };
+    CHECK(run_replace_set(2, 3, bad_hungarian) == INVALID && renames == 0);
+    const char *bad_cyrillic[] = {
+        "/\xd1\x84\xd0\xb0\xd0\xb9\xd0\xbb.bin", "/nx-stage-0.part", "/\xd0\xa4\xd0\x90\xd0\x99\xd0\x9b.bin",
+    };
+    CHECK(run_replace_set(1, 1, bad_cyrillic) == INVALID && renames == 0);
+    const char *bad_greek_ancestor[] = {
+        "/\xcf\x83", "/nx-stage-0.part", "/\xce\xa3/sub.bak",
+    };
+    CHECK(run_replace_set(1, 1, bad_greek_ancestor) == INVALID && renames == 0);
+    // Invalid UTF-8, DEL (0x7f), C1 control (U+0085), and >255 UTF-16 component length rejected.
+    CHECK(control(MKDIR, 0, "/\xc0\xaf", 3) == INVALID);
+    CHECK(control(MKDIR, 0, "/bad\x7f", 5) == INVALID);
+    CHECK(control(MKDIR, 0, "/bad\xc2\x85", 6) == INVALID);
+    char long_seg[260];
+    long_seg[0] = '/';
+    memset(long_seg + 1, 'a', 256);
+    long_seg[257] = 0;
+    CHECK(control(MKDIR, 0, long_seg, 257) == INVALID);
+    // Multi-tilde top-level short name is protected.
+    CHECK(control(MKDIR, 0, "/a~b~1", 6) == PROTECTED);
+    // Legitimate international UTF-8 filename (Hungarian + Japanese) succeeds cleanly in replace_set.
+    put_old("/\xc3\xa1rv\xc3\xadzt\xc5\xb1r\xc5\x91.bin");
+    CHECK(send_new(PUT, "/\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e.part", false, sizeof new_data) == 0);
+    const char *intl_ok[] = {
+        "/\xc3\xa1rv\xc3\xadzt\xc5\xb1r\xc5\x91.bin",
+        "/\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e.part",
+        "/\xc3\xa1rv\xc3\xadzt\xc5\xb1r\xc5\x91.bak",
+    };
+    CHECK(run_replace_set(1, 1, intl_ok) == 0);
+    CHECK(IS_NEW("/\xc3\xa1rv\xc3\xadzt\xc5\xb1r\xc5\x91.bin") && IS_OLD("/\xc3\xa1rv\xc3\xadzt\xc5\xb1r\xc5\x91.bak"));
     CHECK(IS_OLD("/set_lib.so") && IS_OLD("/set_code.apk"));
     CHECK(IS_NEW("/nx-stage-0.part") && IS_NEW("/nx-stage-1.part"));
 

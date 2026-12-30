@@ -39,14 +39,65 @@ static void reset(void) {
     file_reset();
 }
 
+static bool utf8_next(const u8 *p, u32 len, u32 *pos, u32 *cp_out) {
+    if (*pos >= len) return false;
+    u8 b0 = p[*pos];
+    if (b0 < 0x80) {
+        *cp_out = b0;
+        *pos += 1;
+        return true;
+    }
+    if ((b0 & 0xe0) == 0xc0) {
+        if (*pos + 2 > len) return false;
+        u8 b1 = p[*pos + 1];
+        if ((b1 & 0xc0) != 0x80) return false;
+        u32 cp = ((u32)(b0 & 0x1f) << 6) | (b1 & 0x3f);
+        if (cp < 0x80) return false;
+        *cp_out = cp;
+        *pos += 2;
+        return true;
+    }
+    if ((b0 & 0xf0) == 0xe0) {
+        if (*pos + 3 > len) return false;
+        u8 b1 = p[*pos + 1], b2 = p[*pos + 2];
+        if ((b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80) return false;
+        u32 cp = ((u32)(b0 & 0x0f) << 12) | ((u32)(b1 & 0x3f) << 6) | (b2 & 0x3f);
+        if (cp < 0x800 || (cp >= 0xd800 && cp <= 0xdfff)) return false;
+        *cp_out = cp;
+        *pos += 3;
+        return true;
+    }
+    if ((b0 & 0xf8) == 0xf0) {
+        if (*pos + 4 > len) return false;
+        u8 b1 = p[*pos + 1], b2 = p[*pos + 2], b3 = p[*pos + 3];
+        if ((b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 || (b3 & 0xc0) != 0x80) return false;
+        u32 cp = ((u32)(b0 & 0x07) << 18) | ((u32)(b1 & 0x3f) << 12) | ((u32)(b2 & 0x3f) << 6) | (b3 & 0x3f);
+        if (cp < 0x10000 || cp > 0x10ffff) return false;
+        *cp_out = cp;
+        *pos += 4;
+        return true;
+    }
+    return false;
+}
+
 static bool valid_path(const u8 *p, u32 len) {
     if (len < 2 || len >= FS_MAX_PATH || p[0] != '/') return false;
-    for (u32 i = 1; i < len; ++i) {
-        if (p[i] < 32 || strchr("\\:*?\"<>|", p[i])) return false;
-        if (p[i] == '/' && p[i-1] == '/') return false;
-        if ((i+1 == len || p[i+1] == '/') && (p[i] == '.' || p[i] == ' ')) return false;
+    u32 pos = 1, seg_utf16 = 0, prev = '/';
+    while (pos < len) {
+        u32 cp = 0;
+        if (!utf8_next(p, len, &pos, &cp)) return false;
+        if (cp < 0x20 || cp == 0x7f || (cp >= 0x80 && cp <= 0x9f)) return false;
+        if (cp == '/') {
+            if (seg_utf16 == 0 || prev == '.' || prev == ' ') return false;
+            seg_utf16 = 0;
+        } else {
+            if (cp < 0x80 && strchr("\\:*?\"<>|", (int)cp)) return false;
+            seg_utf16 += cp > 0xffff ? 2 : 1;
+            if (seg_utf16 > 255) return false;
+        }
+        prev = cp;
     }
-    return p[len-1] != '/';
+    return seg_utf16 > 0 && prev != '.' && prev != ' ';
 }
 
 static Result mount_sd(void) {
@@ -70,15 +121,22 @@ static bool under(const char *path, const char *const *roots, size_t count) {
     return false;
 }
 
+static bool has_short_name_in(const char *s, size_t n) {
+    for (size_t i = 0; i + 1 < n; ++i) {
+        if (s[i] == '~' && s[i + 1] >= '0' && s[i + 1] <= '9') return true;
+    }
+    return false;
+}
+
 static bool protected_path(const char *path) {
     static const char *const roots[] = {
         "/atmosphere", "/bootloader", "/emuMMC", "/Nintendo",
         "/switchroot", "/EFI", "/payload.bin", "/hbmenu.nro"
     };
-    // FAT also accepts short names, so /ATMOSP~1 is /atmosphere.
-    const char *tilde = strchr(path, '~');
+    // FAT also accepts short names, so /ATMOSP~1 or /a~b~1 is ambiguous at the root.
+    size_t top_len = strcspn(path + 1, "/");
     return under(path, roots, sizeof roots / sizeof *roots) ||
-           (tilde && tilde < path + 1 + strcspn(path + 1, "/") && tilde[1] >= '0' && tilde[1] <= '9');
+           has_short_name_in(path + 1, top_len);
 }
 
 // Port boot files may be replaced. Anything Atmosphere or Hekate needs to start may not.
@@ -352,19 +410,47 @@ static void fs_path(char dst[FS_MAX_PATH], const char *src) {
 }
 
 static bool has_short_name(const char *path) {
-    for (const char *p = path; (p = strchr(p, '~')) != NULL; p++) {
-        if (p[1] >= '0' && p[1] <= '9') return true;
-    }
-    return false;
+    return has_short_name_in(path, strlen(path));
+}
+
+// Conservative BMP case folder for FAT/exFAT conflict checks (ASCII, Latin-1/Ext-A, Greek, Cyrillic).
+static u32 utf8_fold_bmp(u32 cp) {
+    if (cp >= 'A' && cp <= 'Z') return cp + 0x20;
+    if ((cp >= 0x00c0 && cp <= 0x00d6) || (cp >= 0x00d8 && cp <= 0x00de)) return cp + 0x20;
+    if (cp >= 0x0100 && cp <= 0x012e && !(cp & 1)) return cp + 1;
+    if (cp == 0x0130 || cp == 0x0131) return 'i';
+    if (cp >= 0x0132 && cp <= 0x0136 && !(cp & 1)) return cp + 1;
+    if (cp >= 0x0139 && cp <= 0x0147 && (cp & 1)) return cp + 1;
+    if (cp >= 0x014a && cp <= 0x0176 && !(cp & 1)) return cp + 1;
+    if (cp == 0x0178) return 0x00ff;
+    if (cp >= 0x0179 && cp <= 0x017d && (cp & 1)) return cp + 1;
+    if (cp == 0x0386) return 0x03ac;
+    if (cp >= 0x0388 && cp <= 0x038a) return cp + 0x25;
+    if (cp == 0x038c) return 0x03cc;
+    if (cp == 0x038e || cp == 0x038f) return cp + 0x3f;
+    if ((cp >= 0x0391 && cp <= 0x03a1) || (cp >= 0x03a3 && cp <= 0x03ab)) return cp + 0x20;
+    if (cp == 0x03c2) return 0x03c3;
+    if (cp >= 0x0400 && cp <= 0x040f) return cp + 0x50;
+    if (cp >= 0x0410 && cp <= 0x042f) return cp + 0x20;
+    if ((cp >= 0x0460 && cp <= 0x0480 && !(cp & 1)) ||
+        (cp >= 0x048a && cp <= 0x04be && !(cp & 1)) ||
+        (cp >= 0x04d0 && cp <= 0x04fe && !(cp & 1))) return cp + 1;
+    if (cp == 0x2126) return 0x03c9;
+    if (cp == 0x212a) return 'k';
+    if (cp == 0x212b) return 0x00e5;
+    return cp;
 }
 
 static bool paths_overlap(const char *a, const char *b) {
-    size_t la = strlen(a), lb = strlen(b);
-    if (la == lb) return !strcasecmp(a, b);
-    const char *shorter = la < lb ? a : b;
-    const char *longer = la < lb ? b : a;
-    size_t ls = la < lb ? la : lb;
-    return !strncasecmp(longer, shorter, ls) && longer[ls] == '/';
+    u32 pa = 0, pb = 0, la = (u32)strlen(a), lb = (u32)strlen(b);
+    while (pa < la && pb < lb) {
+        u32 ca = 0, cb = 0;
+        if (!utf8_next((const u8 *)a, la, &pa, &ca) || !utf8_next((const u8 *)b, lb, &pb, &cb))
+            return true;
+        if (utf8_fold_bmp(ca) != utf8_fold_bmp(cb)) return false;
+    }
+    if (pa == la && pb == lb) return true;
+    return (pa == la && b[pb] == '/') || (pb == lb && a[pa] == '/');
 }
 
 static Result replace_set(const u8 *data, u32 len) {
