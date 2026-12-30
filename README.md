@@ -7,9 +7,9 @@ Control a modded Nintendo Switch from Linux, Windows, macOS, or an AI assistant 
 > [!IMPORTANT]
 > **Use a USB-C data cable for now.** Wi-Fi support is experimental and can be unreliable even when both devices are on the same network.
 
-**[Download latest release](https://github.com/LevNt3/nx-connect/releases/latest)** · [Command guide](docs/usage.md) · [MCP setup](docs/usage.md#connect-an-ai-assistant) · [Contributing](CONTRIBUTING.md) · [License](LICENSE)
+**[Download latest release](https://github.com/LevNt3/nx-connect/releases/latest)** · [Command guide](docs/usage.md) · [Changelog](CHANGELOG.md) · [MCP setup](docs/usage.md#connect-an-ai-assistant) · [Contributing](CONTRIBUTING.md) · [License](LICENSE)
 
-**v0.3.2** includes the Switch module and Linux, Windows and macOS builds. Windows and macOS are experimental and untested on hardware.
+**v0.4.0** includes the Switch module (protocol 11) and Linux, Windows and macOS builds. Windows and macOS are experimental and untested on hardware.
 
 ## Requirements
 
@@ -31,7 +31,8 @@ You don't need Rust or devkitPro unless you [build from source](CONTRIBUTING.md#
 
 ## Features
 
-- **File transfers & SD management** — SHA-256 verified uploads/downloads (`push`, `pull`, `ls`, `mkdir`, `mv`, `rm`) without overwriting existing files, unless you use `replace`, which keeps a backup.
+- **File transfers & SD management** — SHA-256 verified uploads/downloads (`push`, `pull`, `ls`, `mkdir`, `mv`, `rm`), on-Switch hashing (`hash`), guarded `replace`, atomic multi-file `replace-set` with rollback, optional `--limit-rate`, and `--allow-dir` write restrictions.
+- **Scripting & automation** — `wait` for settled post-boot connections, extended `status` (SD free/total space, running title ID, `home_ready`), reconnect-safe `unlock --yes --wait`, and stable exit codes (`0`–`5`).
 - **Game installation** — Stream-install NSP, NSZ, XCI, and XCZ packages over USB (host-side NSZ decompression, no `prod.keys` needed) and list installed titles.
 - **Screenshots & virtual controller** — Capture 720p JPEG screenshots and send Pro Controller button/stick sequences.
 - **Hekate boot control** — Discover `hekate_ipl.ini` / `bootloader/ini/*.ini` entries, trigger one-time reboots, and auto-unlock Atmosphère emuMMC on boot.
@@ -63,9 +64,12 @@ You don't need Rust or devkitPro unless you [build from source](CONTRIBUTING.md#
 ## Usage
 
 ```sh
+nx-connect wait --timeout 90                     # wait until connected and settled
 nx-connect ls /                                  # list SD card root
 nx-connect push notes.txt /notes.txt             # upload file (SHA-256 verified)
+nx-connect hash /notes.txt                       # SHA-256 directly on the Switch
 nx-connect pull /notes.txt copy.txt              # download file
+nx-connect replace --yes new.bin /switch/app.bin # guarded overwrite with backup
 nx-connect install ./game.nsz                    # stream-install NSP/NSZ/XCI/XCZ
 nx-connect input right right a                   # virtual Pro Controller input
 nx-connect boot-entries                          # list Hekate boot entries
@@ -86,7 +90,7 @@ See [docs/usage.md](docs/usage.md) for the full command list, [MCP setup](docs/u
 - **Not detected on Windows:** use [Zadig](https://zadig.akeo.ie/) to install WinUSB for the NX Connect interface only. Check that it disappears when you unplug the console, since other software can share ID `057e:3000` and replacing the wrong driver can disable another device.
 - **Blocked on macOS:** the build isn't notarized. Allow it in System Settings → Privacy & Security.
 - **Shows disconnected:** wake the Switch, close DBI or other USB homebrew, and check that `atmosphere/contents/420000004e584301/` on the SD card contains `exefs.nsp` and `flags/boot2.flag`. On Linux, `lsusb -d 057e:3000` shows whether the console is detected.
-- **Update or remove:** to update the app, run its [install line](#install) again. To remove it, delete `/usr/local/bin/nx-connect`, or `%LOCALAPPDATA%\Microsoft\WindowsApps\nx-connect.exe` on Windows. To update the Switch module offline, replace only `exefs.nsp` while Atmosphère is off (or use [remote update](docs/usage.md#updates-and-rebooting)). To uninstall/recover the module, delete `atmosphere/contents/420000004e584301` from SD (and `config/nx-connect/lan.ini` + `~/.config/nx-connect/lan.json` if Wi-Fi was enabled).
+- **Update, roll back, or remove:** to update the app, run its [install line](#install) again (save a copy of `/usr/local/bin/nx-connect` first if you want a one-command rollback). To update the Switch module over USB while Atmosphère is idle on HOME, run `nx-connect update exefs.nsp` (automatically backs up the running `exefs.nsp` to `~/.local/state/nx-connect/backups/` and beside the live file as `backup-*`), verify the output, and run `nx-connect reboot --yes` (see [Updates and rebooting](docs/usage.md#updates-and-rebooting)). To roll back the Switch module, either run `nx-connect update ~/.local/state/nx-connect/backups/<previous-sha256>.nsp && nx-connect reboot --yes`, or replace `/atmosphere/contents/420000004e584301/exefs.nsp` offline via Hekate UMS or an SD reader. To remove NX Connect completely, delete `/usr/local/bin/nx-connect` (or `%LOCALAPPDATA%\Microsoft\WindowsApps\nx-connect.exe` on Windows) and `atmosphere/contents/420000004e584301` on SD (plus `config/nx-connect/lan.ini` and `~/.config/nx-connect/lan.json` if Wi-Fi was enabled).
 
 ## License
 

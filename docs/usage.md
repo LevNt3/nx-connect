@@ -143,7 +143,17 @@ CLI errors name the failing command and path (for example `Error: pull /switch/a
 
 Starting with module 0.3.3, a stalled screenshot times out after about 5 seconds. You can then check status and copy logs if the system is still responsive. Further screenshots fail immediately until the first capture finishes. A system-wide freeze may still require a restart.
 
-If an operation times out, inspect the console and installed file before retrying. Power loss between renames or a bad build can leave NX Connect unavailable. Restore the previous `exefs.nsp` via Hekate UMS or an SD reader. There is no automatic crash recovery.
+If an operation times out, inspect the console and installed file before retrying.
+
+### Upgrading and rolling back
+
+- **Recommended upgrade order (for example v0.3.3 to v0.4.0):**
+  1. Keep a copy of your current host `nx-connect` binary, then install the new host binary. The new host remains compatible with the older Switch module (`hash`, `replace-set`, and `replace --sd-backup` refuse cleanly with exit `5` until the module is updated).
+  2. Confirm the Switch is idle on HOME (`nx-connect status` shows `"connected":true`, no game open).
+  3. Run `nx-connect update /path/to/exefs.nsp`. The host verifies the running build, saves a verified backup under `~/.local/state/nx-connect/backups/<old-sha256>.nsp`, stages and swaps the module on SD (leaving `backup-*` beside it), and reads back the installed file.
+  4. Run `nx-connect reboot --yes`, then confirm `nx-connect build-id` and `nx-connect status` (`"file_hash":true`, `"sys_info":true`, `"replace_set":true`).
+- **Online rollback (while USB still answers):** run `nx-connect update ~/.local/state/nx-connect/backups/<old-sha256>.nsp`, verify the output, and run `nx-connect reboot --yes`. Restore your saved host binary if needed.
+- **Offline recovery (if a bad build or power loss between renames prevents NX Connect from starting):** boot into Hekate UMS or insert the SD card into your computer and copy your backed-up `exefs.nsp` back to `/atmosphere/contents/420000004e584301/exefs.nsp` (or delete that folder to disable the sysmodule). There is no automatic crash recovery.
 
 ## Virtual controller
 

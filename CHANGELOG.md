@@ -1,0 +1,41 @@
+# Changelog
+
+All notable changes to NX Connect are documented in this file.
+
+## v0.4.0 (Release Candidate)
+
+Protocol capability version bumped to `11` (`"file_hash":true`, `"sys_info":true`, `"replace_set":true`). Fully backward-compatible with v0.3.2/v0.3.3 hosts and modules (new operations refuse cleanly with exit code `5` and zero writes when paired with an older module).
+
+### Added
+- **On-Switch SHA-256 hashing (`hash`, MCP `file_hash`):** computes size and SHA-256 directly on the Switch in 16 MiB slices (`--timeout SEC`, default 120 s) so scripts can verify existing SD files without pulling them back.
+- **Extended `status`:** reports `sd_free_bytes`, `sd_total_bytes`, `running_title_id` (16-hex title ID or `"none"`), and `home_ready` on protocol `11` modules.
+- **Atomic multi-file set replacement (`replace-set`, MCP `file_replace_set`):** stages and read-back verifies 1–8 existing SD files, then swaps them in a single Switch request with full rollback on any rename failure.
+- **Guarded single-file `replace`:** optional `--expect-sha256 HEX` (`expected_sha256` in MCP) and `--sd-backup /SD` (`sd_backup` in MCP) guards; skips unnecessary downloads and refuses with zero writes on mismatch or occupied backups.
+- **Connection settling (`wait`) & reconnect-safe `unlock --yes --wait`:** waits for a settled Switch connection (`--timeout`, `--settle`, `home_ready`), survives transient post-boot USB drops without retrying `UNLOCK` input itself, and exits `3` on timeout.
+- **Scriptable exit codes & error context:** CLI errors name the failing command and path and exit with stable codes (`0` ok, `1` general/I/O, `2` usage, `3` disconnected/timeout, `4` not found, `5` refused).
+- **Transfer speed limits & write allowlist:** optional `--limit-rate RATE` / `NX_LIMIT_RATE` (16 KiB USB-aligned pacing below 512 KiB/s) and `--allow-dir /DIR` / `NX_ALLOW_DIR` write restrictions across CLI and MCP.
+- **Unattended hardware verification script (`packaging/hw-verify.sh`):** single-run disposable USB/protocol-11 check covering real cable framing, reconnects, hashing, set replacement, and rollback.
+
+### Fixed
+- **USB bulk framing & stale-pipe recovery:** reassembles split `NXSTAT01` / `NXFILE03` replies safely across 64 B / 512 B boundaries, classifies zero-length reads/writes (`Ok(0)`) as `Disconnected` (`3`), prevents `Usb::status()` from spinning on ZLPs, and avoids zero-byte tail reads on malformed control lengths.
+- **Boot-unlock USB self-contention:** drops the old claimed USB handle before reconnecting on disconnect and avoids needless reconnects when the Switch returns `BUSY` (`startup unlock`).
+- **Horizon FAT32 non-ASCII safety:** probes non-ASCII backup paths directly via `HASH` when Horizon's `ls` (`fsDirRead`) omits them, rejects overlapping/case-aliased paths and multi-tilde FAT short names (`~N`) before mutating, and adds a Horizon FAT32 `0x202` diagnostic hint on non-ASCII paths.
+- **Backup & preflight integrity:** rejects symlinks/non-regular files when verifying host backups, validates `replace-set` control packet size before staging any files, rejects duplicate `--expect-sha256` / `--sd-backup` flags on one entry, and keeps `wait` waiting if protocol `11` `SYS_INFO` is `BUSY`.
+- **Switch `BUSY` handling:** prevents a `BUSY` reply from aborting an active multi-slice `HASH` session.
+
+### Upgrade & Rollback (from v0.3.3)
+- **Upgrade:** update the host binary first (it stays compatible with the v0.3.3 Switch module), then run `nx-connect update exefs.nsp` (which backs up the running `exefs.nsp` under `~/.local/state/nx-connect/backups/` and on SD as `backup-*`), verify the output, and run `nx-connect reboot --yes`.
+- **Rollback:** while Atmosphère is running and USB responds, run `nx-connect update ~/.local/state/nx-connect/backups/<old-sha256>.nsp` and `nx-connect reboot --yes`, then restore the previous host binary. If the module does not start, replace `/atmosphere/contents/420000004e584301/exefs.nsp` offline via Hekate UMS or an SD reader.
+
+## v0.3.3 — 2026-12-27
+- Run screenshot capture on a dedicated Switch thread with a 5-second timeout so a stalled capture never blocks status or file transfers.
+- Paginate `titles` past 128 installed titles (with `"truncated": true` when talking to older modules).
+
+## v0.3.2 — 2026-12-27
+- Self-update reliability, packaging improvements, and installer verification.
+
+## v0.3.1 / v0.3.0 — 2026-12-26
+- File replacement (`replace`), startup auto-unlock (`boot_unlock`), faster uploads, and LAN discovery hardening.
+
+## v0.2.0 / v0.1.0 — 2026-12-25..26
+- Initial public release: USB + optional LAN control, verified SD transfers, virtual Pro Controller, Hekate RTC boot selection, and streamed NSP/NSZ/XCI/XCZ installation.

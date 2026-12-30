@@ -1,0 +1,269 @@
+#!/usr/bin/env bash
+# Unattended hardware verification for NX Connect release candidates (protocol 11+).
+#
+# Touches ONLY a unique disposable SD folder (/switch/nx-hwcheck-<ts>-<pid>) and a
+# temporary host directory, and cleans up both on exit. Never touches games or saves.
+#
+# Runtime & Switch restarts:
+#   Default (no flags):         ~20-30 s, 0 restarts (checks running USB module).
+#   With --reboot:              ~70-90 s, 1 Atmosphere PKG3 emuMMC restart.
+#   With --update <exefs.nsp>:  ~75-95 s, 1 Atmosphere PKG3 emuMMC restart (backs up old module first).
+#
+# Usage:
+#   packaging/hw-verify.sh [--bin PATH] [--old-bin PATH] [--reboot] [--update EXEFS.NSP] [--allow-lan]
+set -euo pipefail
+
+BIN="${NX_CONNECT_BIN:-nx-connect}"
+OLD_BIN=""
+DO_REBOOT=0
+UPDATE_NSP=""
+ALLOW_LAN=0
+
+usage() {
+  sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+  exit 0
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --bin)       BIN="$2"; shift 2 ;;
+    --old-bin)   OLD_BIN="$2"; shift 2 ;;
+    --reboot)    DO_REBOOT=1; shift ;;
+    --update)    UPDATE_NSP="$2"; DO_REBOOT=1; shift 2 ;;
+    --allow-lan) ALLOW_LAN=1; shift ;;
+    -h|--help)   usage ;;
+    *)           echo "Unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+if [ "$ALLOW_LAN" -eq 0 ]; then
+  export NX_TRANSPORT=usb
+fi
+unset NX_ALLOW_DIR NX_LIMIT_RATE
+
+START_TS=$(date +%s)
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/nx-hwcheck.XXXXXX")
+SD_DIR="/switch/nx-hwcheck-$(date -u +%Y%m%d%H%M%S)-$$"
+CREATED_FILES=()
+CREATED_DIR=0
+
+run_nx() { "$BIN" "$@"; }
+
+expect_exit() {
+  local want="$1"; shift
+  local rc=0
+  "$@" >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -ne "$want" ]; then
+    echo "FAIL: expected exit $want, got $rc for: $*" >&2
+    exit 1
+  fi
+}
+
+json_get() {
+  python3 -c 'import json,sys; d=json.load(sys.stdin); cur=d
+for k in sys.argv[1].split("."):
+    cur = cur[int(k)] if isinstance(cur, list) else cur.get(k)
+print("" if cur is None else ("true" if cur is True else ("false" if cur is False else cur)))' "$1"
+}
+
+cleanup() {
+  set +e
+  if [ "$CREATED_DIR" -eq 1 ]; then
+    for ((i=${#CREATED_FILES[@]}-1; i>=0; i--)); do
+      run_nx rm --yes "${CREATED_FILES[$i]}" >/dev/null 2>&1 || true
+    done
+    run_nx rm --yes "$SD_DIR" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+sha256_local() { sha256sum "$1" | awk '{print $1}'; }
+
+echo "==> Checking host binary: $BIN"
+VER=$(run_nx --version)
+echo "    $VER"
+
+echo "==> Preflight status check (idle HOME, no game running)"
+ST=$(run_nx status)
+echo "    $ST"
+[ "$(printf '%s' "$ST" | json_get connected)" = "true" ] || { echo "FAIL: Switch not connected" >&2; exit 3; }
+if [ "$ALLOW_LAN" -eq 0 ]; then
+  [ "$(printf '%s' "$ST" | json_get transport)" = "usb" ] || { echo "FAIL: expected USB transport" >&2; exit 1; }
+fi
+TITLE=$(printf '%s' "$ST" | json_get running_title_id)
+if [ -n "$TITLE" ] && [ "$TITLE" != "none" ]; then
+  echo "FAIL: refusing to run while title $TITLE is active" >&2
+  exit 5
+fi
+HOME_READY=$(printf '%s' "$ST" | json_get home_ready)
+if [ "$HOME_READY" = "false" ]; then
+  echo "FAIL: Switch HOME is not ready" >&2
+  exit 5
+fi
+
+# Verify optional update + single emuMMC reboot before protocol-11 checks.
+EXPECTED_BUILD=""
+if [ -n "$UPDATE_NSP" ]; then
+  [ -f "$UPDATE_NSP" ] || { echo "FAIL: update package not found: $UPDATE_NSP" >&2; exit 4; }
+  echo "==> Updating Switch module (backs up current exefs.nsp first)"
+  UPD=$(run_nx update "$UPDATE_NSP")
+  echo "    $UPD"
+  EXPECTED_BUILD=$(printf '%s' "$UPD" | json_get installed)
+  if [ -z "$EXPECTED_BUILD" ]; then
+    EXPECTED_BUILD=$(printf '%s' "$UPD" | json_get build)
+  fi
+fi
+
+if [ "$DO_REBOOT" -eq 1 ]; then
+  echo "==> Rebooting Switch once into Atmosphere PKG3 emuMMC (expect ~45-60 s)"
+  REB=$(run_nx reboot --yes)
+  echo "    $REB"
+  [ "$(printf '%s' "$REB" | json_get reconnected)" = "true" ] || { echo "FAIL: reboot did not reconnect" >&2; exit 1; }
+  echo "==> Waiting for settled post-boot connection"
+  WAIT_ST=$(run_nx wait --timeout 90 --settle 2)
+  echo "    $WAIT_ST"
+  [ "$(printf '%s' "$WAIT_ST" | json_get connected)" = "true" ] || { echo "FAIL: wait did not report connected" >&2; exit 3; }
+  if [ -n "$EXPECTED_BUILD" ]; then
+    CUR_BUILD=$(run_nx build-id | json_get build)
+    [ "$CUR_BUILD" = "$EXPECTED_BUILD" ] || { echo "FAIL: build-id $CUR_BUILD != expected $EXPECTED_BUILD" >&2; exit 1; }
+    echo "    build-id verified: $CUR_BUILD"
+  fi
+  echo "==> Verifying reconnect-safe unlock --yes --wait"
+  UNL=$(run_nx unlock --yes --wait --timeout 30)
+  echo "    $UNL"
+  [ "$(printf '%s' "$UNL" | json_get home_verified)" = "true" ] || { echo "FAIL: HOME not verified after unlock" >&2; exit 1; }
+  ST=$(run_nx status)
+fi
+
+echo "==> Verifying protocol 11 capabilities and free space"
+for cap in file_hash sys_info replace_set; do
+  [ "$(printf '%s' "$ST" | json_get "$cap")" = "true" ] || { echo "FAIL: module missing $cap (update module first)" >&2; exit 5; }
+done
+FREE_BYTES=$(printf '%s' "$ST" | json_get sd_free_bytes)
+[ -n "$FREE_BYTES" ] && [ "$FREE_BYTES" -gt $((64 * 1024 * 1024)) ] || { echo "FAIL: <64 MiB free on SD ($FREE_BYTES)" >&2; exit 1; }
+
+if [ "$ALLOW_LAN" -eq 0 ]; then
+  echo "==> Taking HOME screenshot"
+  run_nx screenshot "$TMP/home.jpg"
+  python3 -c 'import sys; b=open(sys.argv[1],"rb").read(); assert b[:2]==b"\xff\xd8" and b[-2:]==b"\xff\xd9" and len(b)>4096' "$TMP/home.jpg"
+fi
+
+echo "==> Creating disposable SD directory: $SD_DIR"
+run_nx mkdir "$SD_DIR" >/dev/null
+CREATED_DIR=1
+
+echo "==> Testing USB bulk & control packet boundaries (0, 63, 64, 65, 511, 512, 513, 16K, 256K, 256K+1)"
+for sz in 0 63 64 65 511 512 513 16384 262144 262145; do
+  f="$TMP/b_${sz}.bin"
+  sd="$SD_DIR/b_${sz}.bin"
+  if [ "$sz" -eq 0 ]; then : > "$f"; else head -c "$sz" /dev/urandom > "$f"; fi
+  want=$(sha256_local "$f")
+  push_out=$(run_nx push "$f" "$sd")
+  CREATED_FILES+=("$sd")
+  [ "$(printf '%s' "$push_out" | json_get sha256)" = "$want" ] || { echo "FAIL: push sha mismatch for size $sz" >&2; exit 1; }
+  hash_out=$(run_nx hash "$sd")
+  [ "$(printf '%s' "$hash_out" | json_get sha256)" = "$want" ] || { echo "FAIL: sd hash mismatch for size $sz" >&2; exit 1; }
+  [ "$(printf '%s' "$hash_out" | json_get bytes)" = "$sz" ] || { echo "FAIL: sd size mismatch for size $sz" >&2; exit 1; }
+  run_nx pull "$sd" "$TMP/pull_${sz}.bin" >/dev/null
+  cmp -s "$f" "$TMP/pull_${sz}.bin" || { echo "FAIL: pull mismatch for size $sz" >&2; exit 1; }
+  run_nx rm --yes "$sd" >/dev/null
+  unset 'CREATED_FILES[${#CREATED_FILES[@]}-1]'
+done
+
+echo "==> Testing 64->65 byte padded control reply (ls) and wait timeout exit code (3)"
+PAD_NAME="nx_pad_reply_boundary_test.bin" # 30 chars: 1+8+31=40 body -> 24+40=64 -> 65-byte padded reply
+printf 'pad' > "$TMP/$PAD_NAME"
+run_nx push "$TMP/$PAD_NAME" "$SD_DIR/$PAD_NAME" >/dev/null
+CREATED_FILES+=("$SD_DIR/$PAD_NAME")
+LS_PAD=$(run_nx ls "$SD_DIR")
+python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert [e["name"] for e in d["entries"]]==[sys.argv[2]]' "$LS_PAD" "$PAD_NAME"
+run_nx rm --yes "$SD_DIR/$PAD_NAME" >/dev/null
+unset 'CREATED_FILES[${#CREATED_FILES[@]}-1]'
+expect_exit 3 run_nx wait --timeout 1 --settle 5
+
+echo "==> Testing paced transfer (--limit-rate 256K, 16 KiB USB sub-chunks)"
+head -c $((128 * 1024)) /dev/urandom > "$TMP/paced.bin"
+want_paced=$(sha256_local "$TMP/paced.bin")
+t0=$(python3 -c 'import time; print(time.monotonic())')
+run_nx push --limit-rate 256K "$TMP/paced.bin" "$SD_DIR/paced.bin" >/dev/null
+CREATED_FILES+=("$SD_DIR/paced.bin")
+dt=$(python3 -c "import time; print(f'{time.monotonic() - $t0:.3f}')")
+[ "$(run_nx hash "$SD_DIR/paced.bin" | json_get sha256)" = "$want_paced" ] || { echo "FAIL: paced hash mismatch" >&2; exit 1; }
+python3 -c "assert float('$dt') >= 0.30, f'paced transfer too fast: $dt s'"
+echo "    128 KiB at 256K took ${dt}s (SHA-256 matched)"
+
+echo "==> Testing multi-slice on-Switch hash (18 MiB > 16 MiB slice)"
+head -c $((18 * 1024 * 1024)) /dev/urandom > "$TMP/big18m.bin"
+want_big=$(sha256_local "$TMP/big18m.bin")
+run_nx push "$TMP/big18m.bin" "$SD_DIR/big18m.bin" >/dev/null
+CREATED_FILES+=("$SD_DIR/big18m.bin")
+big_out=$(run_nx hash "$SD_DIR/big18m.bin")
+[ "$(printf '%s' "$big_out" | json_get sha256)" = "$want_big" ] || { echo "FAIL: 18 MiB hash mismatch" >&2; exit 1; }
+[ "$(printf '%s' "$big_out" | json_get bytes)" = "$((18 * 1024 * 1024))" ] || { echo "FAIL: 18 MiB size mismatch" >&2; exit 1; }
+run_nx rm --yes "$SD_DIR/big18m.bin" >/dev/null
+unset 'CREATED_FILES[${#CREATED_FILES[@]}-1]'
+
+echo "==> Testing guarded replace, 2-file replace-set, rollback, allowlist, and exit codes"
+printf 'alpha-v1-%s\n' "$$" > "$TMP/a1.bin"
+printf 'alpha-v2-%s\n' "$$" > "$TMP/a2.bin"
+printf 'beta-v1-%s\n'  "$$" > "$TMP/b1.bin"
+printf 'beta-v2-%s\n'  "$$" > "$TMP/b2.bin"
+sha_a1=$(sha256_local "$TMP/a1.bin")
+sha_a2=$(sha256_local "$TMP/a2.bin")
+sha_b1=$(sha256_local "$TMP/b1.bin")
+sha_b2=$(sha256_local "$TMP/b2.bin")
+
+run_nx push "$TMP/a1.bin" "$SD_DIR/a.bin" >/dev/null; CREATED_FILES+=("$SD_DIR/a.bin")
+run_nx push "$TMP/b1.bin" "$SD_DIR/b.bin" >/dev/null; CREATED_FILES+=("$SD_DIR/b.bin")
+
+# Exit 4: missing file on hash
+expect_exit 4 run_nx hash "$SD_DIR/does-not-exist.bin"
+
+# Exit 5: wrong expected SHA-256 refuses without changing live file
+expect_exit 5 run_nx replace --yes --expect-sha256 "$sha_a2" --sd-backup "$SD_DIR/a.bak" "$TMP/a2.bin" "$SD_DIR/a.bin"
+[ "$(run_nx hash "$SD_DIR/a.bin" | json_get sha256)" = "$sha_a1" ]
+
+# Guarded single replace with on-SD backup
+run_nx replace --yes --expect-sha256 "$sha_a1" --sd-backup "$SD_DIR/a.bak" "$TMP/a2.bin" "$SD_DIR/a.bin" >/dev/null
+CREATED_FILES+=("$SD_DIR/a.bak")
+[ "$(run_nx hash "$SD_DIR/a.bin" | json_get sha256)" = "$sha_a2" ]
+[ "$(run_nx hash "$SD_DIR/a.bak" | json_get sha256)" = "$sha_a1" ]
+
+# Exit 5: occupied sd-backup refuses without changing live file
+expect_exit 5 run_nx replace --yes --expect-sha256 "$sha_a2" --sd-backup "$SD_DIR/a.bak" "$TMP/a1.bin" "$SD_DIR/a.bin"
+[ "$(run_nx hash "$SD_DIR/a.bin" | json_get sha256)" = "$sha_a2" ]
+
+# 2-file replace-set swap & swap-back
+run_nx replace-set --yes \
+  --file "$TMP/a1.bin" "$SD_DIR/a.bin" --expect-sha256 "$sha_a2" --sd-backup "$SD_DIR/a2.bak" \
+  --file "$TMP/b2.bin" "$SD_DIR/b.bin" --expect-sha256 "$sha_b1" --sd-backup "$SD_DIR/b1.bak" >/dev/null
+CREATED_FILES+=("$SD_DIR/a2.bak" "$SD_DIR/b1.bak")
+[ "$(run_nx hash "$SD_DIR/a.bin" | json_get sha256)" = "$sha_a1" ]
+[ "$(run_nx hash "$SD_DIR/b.bin" | json_get sha256)" = "$sha_b2" ]
+[ "$(run_nx hash "$SD_DIR/a2.bak" | json_get sha256)" = "$sha_a2" ]
+[ "$(run_nx hash "$SD_DIR/b1.bak" | json_get sha256)" = "$sha_b1" ]
+
+# Exit 5: NX_ALLOW_DIR blocks writes outside allowed folder
+expect_exit 5 env NX_ALLOW_DIR="/switch/nx-hwcheck-other" "$BIN" push "$TMP/a1.bin" "$SD_DIR/blocked.bin"
+run_nx push --allow-dir "$SD_DIR" "$TMP/a1.bin" "$SD_DIR/allowed.bin" >/dev/null
+CREATED_FILES+=("$SD_DIR/allowed.bin")
+
+if [ -n "$OLD_BIN" ]; then
+  echo "==> Checking older host compatibility: $OLD_BIN"
+  "$OLD_BIN" status >/dev/null
+  "$OLD_BIN" ls "$SD_DIR" >/dev/null
+  "$OLD_BIN" pull "$SD_DIR/a.bin" "$TMP/old_pull.bin" >/dev/null
+  cmp -s "$TMP/a1.bin" "$TMP/old_pull.bin"
+fi
+
+echo "==> Cleaning up disposable SD files and confirming removal"
+cleanup
+CREATED_DIR=0
+trap 'rm -rf "$TMP"' EXIT
+expect_exit 4 run_nx ls "$SD_DIR"
+FINAL_ST=$(run_nx status)
+[ "$(printf '%s' "$FINAL_ST" | json_get connected)" = "true" ]
+
+ELAPSED=$(( $(date +%s) - START_TS ))
+echo "PASS: all hardware checks succeeded in ${ELAPSED}s (reboots: $DO_REBOOT)"
