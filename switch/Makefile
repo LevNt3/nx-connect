@@ -3,7 +3,7 @@ export PATH := $(DEVKITPRO)/devkitA64/bin:$(DEVKITPRO)/tools/bin:$(PATH)
 OUT := build/sd/atmosphere/contents/420000004e584301
 CC := aarch64-none-elf-gcc
 
-.PHONY: all test
+.PHONY: all test e2e
 all: $(OUT)/exefs.nsp
 
 $(OUT)/exefs.nsp: main.c files.c dev.c install.c lan.c lock.c screen.c dev.h files.h install.h lan.h screen.h npdm.json package.py Makefile
@@ -25,3 +25,9 @@ test:
 	build/files_test
 	cc -std=gnu11 -Wall -Wextra -Werror -pthread -Itests tests/screen_test.c screen.c -o build/screen_test
 	build/screen_test
+
+# Runs the real host CLI (NX_BIN) against the real Switch files.c over loopback TCP.
+e2e:
+	mkdir -p build
+	cc -std=gnu11 -Wall -Wextra -Werror -DHASH_SLICE=524288 -Itests tests/e2e_server.c files.c -o build/e2e_server
+	python3 tests/e2e_test.py "$${NX_BIN:-../target/debug/nx-connect}" build/e2e_server

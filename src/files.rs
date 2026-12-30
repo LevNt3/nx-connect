@@ -895,9 +895,17 @@ fn replace_set_with<B: SetBackend>(
     let mut backup_paths = Vec::with_capacity(specs.len());
     let mut sizes = Vec::with_capacity(specs.len());
     let mut new_hashes = Vec::with_capacity(specs.len());
-    let cleanup_staged = |backend: &mut B, staged: &[String]| {
+    let cleanup_staged = |backend: &mut B, staged: &[String]| -> String {
+        let mut leftover = Vec::new();
         for p in staged {
-            let _ = backend.remove_sd(p);
+            if backend.remove_sd(p).is_err() {
+                leftover.push(p.as_str());
+            }
+        }
+        if leftover.is_empty() {
+            String::new()
+        } else {
+            format!("; leftover staged file(s) on SD: {}", leftover.join(", "))
         }
     };
     for (i, ((spec, (file, size, sha)), _)) in specs.iter().zip(snapshots).zip(expected).enumerate() {
@@ -907,24 +915,24 @@ fn replace_set_with<B: SetBackend>(
             .clone()
             .unwrap_or_else(|| format!("/nx-connect-old-{tag:016x}-{i}.old"));
         if let Err(e) = backend.upload_staged(&staged, file, size) {
-            cleanup_staged(backend, &staged_paths);
-            let msg = format!("{e}. Staging failed; original files remain in place");
+            let note = cleanup_staged(backend, &staged_paths);
+            let msg = format!("{e}. Staging failed; original files remain in place{note}");
             return Err(wrap_error(e, msg));
         }
         staged_paths.push(staged.clone());
         match backend.hash_sd(&staged) {
             Ok(v) if v["sha256"].as_str() == Some(sha.as_str()) => {}
             Ok(_) => {
-                cleanup_staged(backend, &staged_paths);
+                let note = cleanup_staged(backend, &staged_paths);
                 return Err(format!(
-                    "staged read-back mismatch for {}. Original files remain in place",
+                    "staged read-back mismatch for {}. Original files remain in place{note}",
                     spec.remote
                 )
                 .into());
             }
             Err(e) => {
-                cleanup_staged(backend, &staged_paths);
-                let msg = format!("{e}. Staged verify failed; original files remain in place");
+                let note = cleanup_staged(backend, &staged_paths);
+                let msg = format!("{e}. Staged verify failed; original files remain in place{note}");
                 return Err(wrap_error(e, msg));
             }
         }
@@ -950,7 +958,13 @@ fn replace_set_with<B: SetBackend>(
     if let Err(e) = backend.commit_set(&payload) {
         let msg = e.to_string();
         if msg.contains("restore failed") {
-            return Err(wrap_error(e, format!("{msg}. Check SD backups before booting")));
+            return Err(wrap_error(
+                e,
+                format!(
+                    "{msg}. Check SD backups before booting (backups: {})",
+                    backup_paths.join(", ")
+                ),
+            ));
         }
         let is_clean_rollback = msg.contains("already exists")
             || msg.contains("protected")
@@ -958,12 +972,19 @@ fn replace_set_with<B: SetBackend>(
             || msg.contains("Switch filesystem error")
             || msg.contains("invalid SD path");
         if is_clean_rollback {
-            cleanup_staged(backend, &staged_paths);
-            return Err(wrap_error(e, format!("{msg}. Swap rolled back; original files remain in place")));
+            let note = cleanup_staged(backend, &staged_paths);
+            return Err(wrap_error(
+                e,
+                format!("{msg}. Swap rolled back; original files remain in place{note}"),
+            ));
         }
         return Err(wrap_error(
             e,
-            format!("{msg}. Swap outcome is unverified; inspect live files and staged/backup paths before retrying"),
+            format!(
+                "{msg}. Swap outcome is unverified; inspect live files with hash before retrying (staged: {}; backups: {})",
+                staged_paths.join(", "),
+                backup_paths.join(", ")
+            ),
         ));
     }
 

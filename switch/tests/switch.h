@@ -16,7 +16,8 @@ typedef u32 Result;
 #define R_SUCCEEDED(rc) ((rc) == 0)
 #define FS_MAX_PATH 0x301
 
-typedef struct { int unused; } FsFileSystem, FsDir, Event;
+typedef struct { int unused; } FsFileSystem, Event;
+typedef struct { void *dir; char path[FS_MAX_PATH]; } FsDir;
 typedef struct { int fd; } FsFile;
 typedef struct { char name[FS_MAX_PATH]; s64 file_size; signed char type; } FsDirectoryEntry;
 typedef enum { FsDirEntryType_Dir, FsDirEntryType_File } FsDirEntryType;

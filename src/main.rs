@@ -115,13 +115,16 @@ fn target_has_non_ascii_sd_path(op: &str, target: &str) -> bool {
     !sd.is_ascii()
 }
 
-fn with_cmd_context<T>(op: &str, target: Option<&str>, res: HostResult<T>) -> HostResult<T> {
+fn with_cmd_context_hint<T>(
+    op: &str,
+    target: Option<&str>,
+    non_ascii_sd: bool,
+    res: HostResult<T>,
+) -> HostResult<T> {
     res.map_err(|e| {
         let kind = classify_error(&*e);
         let raw = e.to_string();
-        let hint = if kind == ExitKind::NotFound
-            && raw.contains("SD path not found")
-            && target.is_some_and(|t| target_has_non_ascii_sd_path(op, t))
+        let hint = if kind == ExitKind::NotFound && raw.contains("SD path not found") && non_ascii_sd
         {
             NON_ASCII_0X202_HINT
         } else {
@@ -133,6 +136,11 @@ fn with_cmd_context<T>(op: &str, target: Option<&str>, res: HostResult<T>) -> Ho
         };
         NxError::new(kind, msg)
     })
+}
+
+fn with_cmd_context<T>(op: &str, target: Option<&str>, res: HostResult<T>) -> HostResult<T> {
+    let non_ascii = target.is_some_and(|t| target_has_non_ascii_sd_path(op, t));
+    with_cmd_context_hint(op, target, non_ascii, res)
 }
 
 fn decode(request: &[u8; 16], reply: &[u8], transport: &str, address: Option<String>) -> HostResult<Value> {
@@ -1125,18 +1133,33 @@ async fn run() -> HostResult<()> {
         [cmd, rest @ ..] if cmd == "replace" => {
             let (spec, policy) = parse_replace_args(rest)?;
             let remote = spec.remote.clone();
+            let non_ascii = !spec.remote.is_ascii()
+                || spec.sd_backup.as_deref().is_some_and(|b| !b.is_ascii());
             println!(
                 "{}",
-                with_cmd_context("replace", Some(&remote), files::replace_with_policy(&spec, &policy))?
+                with_cmd_context_hint(
+                    "replace",
+                    Some(&remote),
+                    non_ascii,
+                    files::replace_with_policy(&spec, &policy)
+                )?
             )
         }
         [cmd, rest @ ..] if cmd == "replace-set" => {
             let (specs, policy) = parse_replace_set_args(rest)?;
             let targets: Vec<_> = specs.iter().map(|s| s.remote.as_str()).collect();
             let label = targets.join(",");
+            let non_ascii = specs.iter().any(|s| {
+                !s.remote.is_ascii() || s.sd_backup.as_deref().is_some_and(|b| !b.is_ascii())
+            });
             println!(
                 "{}",
-                with_cmd_context("replace-set", Some(&label), files::replace_set_with_policy(&specs, &policy))?
+                with_cmd_context_hint(
+                    "replace-set",
+                    Some(&label),
+                    non_ascii,
+                    files::replace_set_with_policy(&specs, &policy)
+                )?
             )
         }
         [cmd, rest @ ..] if cmd == "pull" => {

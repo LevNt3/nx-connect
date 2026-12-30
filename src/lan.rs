@@ -255,13 +255,20 @@ impl LanLink {
                 break;
             }
         }
+        if !resp.ends_with(b"\r\n\r\n") {
+            return Err("malformed LAN handshake response (unterminated headers)".into());
+        }
         let head = std::str::from_utf8(&resp)?;
         let status_line = head.lines().next().unwrap_or("");
         if status_line.contains(" 401 ") {
-            return Err("LAN authentication failed (invalid shared token)".into());
+            return Err(crate::NxError::refused(
+                "LAN authentication failed (invalid shared token)",
+            ));
         }
         if status_line.contains(" 403 ") {
-            return Err("LAN access denied (host IP outside configured allow_cidr)".into());
+            return Err(crate::NxError::refused(
+                "LAN access denied (host IP outside configured allow_cidr)",
+            ));
         }
         if !status_line.starts_with("HTTP/1.1 200") {
             return Err(format!("unexpected LAN handshake response: {status_line:?}").into());
@@ -525,6 +532,7 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.to_string().contains("authentication failed"));
+        assert_eq!(crate::classify_error(&*err), crate::ExitKind::Refused);
 
         let link = LanLink::connect(Ipv4Addr::LOCALHOST, port, token).unwrap();
         let req = *b"NXSTAT01test1234";
