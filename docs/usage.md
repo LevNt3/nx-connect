@@ -133,7 +133,7 @@ Starting with module protocol `11` (`"sys_info":true`), `status` also reports `s
 - `soc_temp_c`, `pcb_temp_c` — SoC and PCB temperatures from `ts`
 - `charging` (`true`/`false`) and `charger_type` (`"none"`, `"usb"`, `"official"`, `"unsupported"`) from `psm`
 - `running_hbl` (`true`/`false`, present when an application is running and Atmosphère override info is readable)
-- `foreground` (`"home"`, `"game"`, `"system_message"`, or `"unknown"`) — process-based via `pm:dmnt`: reports `"system_message"` when a Horizon system dialog applet (`error` `0100000000001005`, `fatal`, `maintenance`, `playerSelect`, `swkbd`, or `controller`) is running, `"game"` when an application process is running, `"home"` when `qlaunch` is running with no app or dialog applet, and `"unknown"` otherwise. Note: `pm:dmnt` cannot see `qlaunch`-internal popups or lock screens without a `screenshot`, or distinguish a game suspended behind HOME from one in front.
+- `foreground` (`"home"`, `"game"`, `"system_message"`, or `"unknown"`) — process-based via `pm:dmnt`: reports `"system_message"` when a transient Horizon dialog applet (`error` `0100000000001005`, `playerSelect` `0100000000001007`, `swkbd` `0100000000001008`, or `controller` `0100000000001003`) is running, `"game"` when an application process is running, `"home"` when `qlaunch` is running with no app or dialog applet, and `"unknown"` otherwise. Note: `pm:dmnt` cannot see `qlaunch`-internal popups or lock screens without a `screenshot`, or distinguish a game suspended behind HOME from one in front.
 
 ### Recovering a hung test app (`close` and `reboot --force`)
 
@@ -142,7 +142,7 @@ Starting with module protocol `11` (`"sys_info":true`), `status` also reports `s
 >
 > **Agent rule:** Only use `close --yes --title ID` or `reboot --yes --force` on the specific app you are testing — **never** on the user's own games.
 
-- `nx-connect close --yes --title <16-HEX-ID>` (requires `"app_control":true`): terminates the running application via `pm:shell` **only** if its running title ID exactly matches `--title ID`. If no game is running or a different title is running, it refuses with exit code `5` and reports which title is active. Wait up to 5 s for exit and reports `"exited": true|false`. Note: if a severe GPU/driver hang wedges `nvdrv`/`vi`, terminating the app process may not restore HOME.
+- `nx-connect close --yes --title <16-HEX-ID>` (requires `"app_control":true`): terminates the running application via `pm:shell` **only** if its running title ID exactly matches `--title ID`. If no game is running or a different title is running, it refuses with exit code `5` and reports which title is active. Waits up to 5 s for exit and reports `"exited": true|false`. Horizon normally shows `"The software was closed because an error occurred."` when an app is ended from outside; `nx-connect` does not dismiss that dialog automatically (dismiss manually with `nx-connect input a` + `nx-connect detach` after checking `status` / `screenshot`). Note: if a severe GPU/driver hang wedges `nvdrv`/`vi`, terminating the app process may not restore HOME.
 - `nx-connect reboot --yes --force [TARGET]` (requires `"app_control":true`): last-resort recovery when `close` fails. Without `--force`, `reboot --yes` keeps refusing while any application is running. Neither command is exposed in MCP.
 
 ### Scripting errors and exit codes

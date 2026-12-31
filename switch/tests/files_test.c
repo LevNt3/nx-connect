@@ -1,6 +1,7 @@
 // Runs files.c against a temporary directory, with failures injected into the file swap.
 #include "../dev.h"
 #include "../files.h"
+#include "../foreground.h"
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -512,6 +513,69 @@ static void replace_set_tests(void) {
     CHECK(access(host("/nx-old-0.old"), F_OK) != 0 && access(host("/nx-old-1.old"), F_OK) != 0);
 }
 
+typedef struct {
+    const uint64_t *tids;
+    size_t count;
+    uint64_t extra;
+} MockProcSet;
+
+static bool mock_proc_running(uint64_t tid, void *ctx) {
+    const MockProcSet *s = ctx;
+    if (s->extra && tid == s->extra) return true;
+    for (size_t i = 0; i < s->count; ++i) {
+        if (s->tids[i] == tid) return true;
+    }
+    return false;
+}
+
+static void foreground_classification_tests(void) {
+    // Guard against listing any resident sysmodule (0x...00XX) or always-resident
+    // system applet (qlaunch 0x1000, overlayDisp 0x100C) in NX_DIALOG_APPLETS.
+    for (size_t i = 0; i < sizeof NX_DIALOG_APPLETS / sizeof *NX_DIALOG_APPLETS; ++i) {
+        uint64_t tid = NX_DIALOG_APPLETS[i];
+        CHECK(tid >= 0x0100000000001001ULL && tid <= 0x0100000000001013ULL);
+        CHECK(tid != 0x0100000000001000ULL && tid != 0x010000000000100CULL);
+    }
+
+    // Representative idle Switch V2 + Atmosphere process list (resident sysmodules
+    // including fatal 0x0034, custom sysmodules, qlaunch, and overlayDisp).
+    static const uint64_t idle_home_procs[] = {
+        0x0100000000000000ULL, 0x0100000000000005ULL, 0x0100000000000010ULL,
+        0x0100000000000013ULL, 0x0100000000000014ULL, 0x0100000000000016ULL,
+        0x0100000000000018ULL, 0x0100000000000020ULL, 0x0100000000000028ULL,
+        0x010000000000002DULL, 0x0100000000000034ULL, // fatal (always resident!)
+        0x0100000000000036ULL, 0x0100000000000037ULL, 0x010000000000003EULL,
+        0x0100000000000042ULL, 0x0100000000001000ULL, // qlaunch (always resident)
+        0x010000000000100CULL,                        // overlayDisp (always resident)
+        0x420000004E584301ULL,                        // nx-connect
+        0x420000000007E51AULL,                        // nx-ovlloader
+        0x00FF0000636C6BFFULL,                        // sys-clk
+    };
+    MockProcSet ps = { idle_home_procs, sizeof idle_home_procs / sizeof *idle_home_procs, 0 };
+
+    // Idle HOME must report home (1), never system_message (3).
+    CHECK(nx_classify_foreground(mock_proc_running, &ps, false, true) == 1);
+    // Running game/hbmenu with no dialog reports game (2).
+    CHECK(nx_classify_foreground(mock_proc_running, &ps, true, true) == 2);
+    // Neither app nor qlaunch reports unknown (0).
+    CHECK(nx_classify_foreground(mock_proc_running, &ps, false, false) == 0);
+
+    // Post-close error dialog (LibraryAppletError 0x1005) -> system_message (3), then dismissed -> home (1).
+    ps.extra = 0x0100000000001005ULL;
+    CHECK(nx_classify_foreground(mock_proc_running, &ps, false, true) == 3);
+    CHECK(nx_classify_foreground(mock_proc_running, &ps, true, true) == 3);
+    ps.extra = 0;
+    CHECK(nx_classify_foreground(mock_proc_running, &ps, false, true) == 1);
+
+    // User picker / keyboard / controller dialogs -> system_message (3).
+    ps.extra = 0x0100000000001007ULL;
+    CHECK(nx_classify_foreground(mock_proc_running, &ps, false, true) == 3);
+    ps.extra = 0x0100000000001008ULL;
+    CHECK(nx_classify_foreground(mock_proc_running, &ps, true, true) == 3);
+    ps.extra = 0x0100000000001003ULL;
+    CHECK(nx_classify_foreground(mock_proc_running, &ps, false, true) == 3);
+}
+
 int main(void) {
     static const char file[] = "/switchroot/w/bl33.bin";
     strcpy(root, "/tmp/nx-files-test-XXXXXX");
@@ -570,6 +634,7 @@ int main(void) {
     interrupted_log();
     hash_and_sys_info();
     replace_set_tests();
+    foreground_classification_tests();
 
     // Protocol 12: EXT_STATUS (48 B), SYS_INFO backward compat (25 B), and APP_CLOSE routing.
     mock_title_id = 0x0100cd801ce5e000ULL;

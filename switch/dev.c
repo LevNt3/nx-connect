@@ -1,5 +1,6 @@
 #include "dev.h"
 #include "files.h"
+#include "foreground.h"
 #include "screen.h"
 #include <limits.h>
 #include <stdio.h>
@@ -59,20 +60,10 @@ static bool ams_get_hbl_flag(u64 pid, bool *is_hbl) {
     return true;
 }
 
-static bool any_system_dialog_running(void) {
-    static const u64 dialogs[] = {
-        0x0100000000001005ULL, // LibraryAppletError ("The software was closed because an error occurred", error codes)
-        0x0100000000000034ULL, // fatal
-        0x0100000000001015ULL, // maintenance
-        0x0100000000001007ULL, // playerSelect
-        0x0100000000001008ULL, // swkbd
-        0x0100000000001003ULL, // controller
-    };
+static bool pmdmnt_tid_running(u64 tid, void *ctx) {
+    (void)ctx;
     u64 pid = 0;
-    for (size_t i = 0; i < sizeof dialogs / sizeof *dialogs; ++i) {
-        if (R_SUCCEEDED(pmdmntGetProcessId(&pid, dialogs[i]))) return true;
-    }
-    return false;
+    return R_SUCCEEDED(pmdmntGetProcessId(&pid, tid));
 }
 
 static u32 read_clock_hz(PcvModuleId mod) {
@@ -125,15 +116,7 @@ void dev_ext_status(DevExtStatus *out) {
         bool home_ok = R_SUCCEEDED(pmdmntGetProcessId(&qpid, 0x0100000000001000ULL));
         if (home_ok) out->flags |= 1;
 
-        if (any_system_dialog_running()) {
-            out->foreground = 3; // system_message
-        } else if (app_running) {
-            out->foreground = 2; // game
-        } else if (home_ok) {
-            out->foreground = 1; // home
-        } else {
-            out->foreground = 0; // unknown
-        }
+        out->foreground = nx_classify_foreground(pmdmnt_tid_running, NULL, app_running, home_ok);
         pmdmntExit();
     }
 
