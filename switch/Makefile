@@ -31,3 +31,4 @@ e2e:
 	mkdir -p build
 	cc -std=gnu11 -Wall -Wextra -Werror -DHASH_SLICE=524288 -Itests tests/e2e_server.c files.c -o build/e2e_server
 	python3 tests/e2e_test.py "$${NX_BIN:-../target/debug/nx-connect}" build/e2e_server
+	python3 tests/lan_fault_test.py "$${NX_BIN:-../target/debug/nx-connect}" build/e2e_server

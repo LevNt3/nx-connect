@@ -124,61 +124,111 @@ fn valid_reply(token: &str, probe: &[u8; 24], ip: Ipv4Addr, reply: &[u8]) -> boo
     mac.verify_slice(reply).is_ok()
 }
 
-fn discover(cfg: &LanConfig) -> HostResult<Ipv4Addr> {
+fn valid_token(token: &str) -> bool {
+    (16..=67).contains(&token.len()) && token.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+fn discover_on_socket(
+    sock: &UdpSocket,
+    token: &str,
+    port: u16,
+    targets: &[Ipv4Addr],
+    accept_ip: impl Fn(Ipv4Addr) -> bool,
+    round_waits_ms: &[u64],
+) -> HostResult<Ipv4Addr> {
     let mut probe = *b"NXFIND01................";
     getrandom::fill(&mut probe[8..]).map_err(|e| format!("OS random generator failed: {e}"))?;
-    let hint = cfg.host.as_ref().and_then(|s| s.parse::<Ipv4Addr>().ok());
-    for subnet in profiles(&cfg.allow_cidr)? {
-        // UDP connect selects a local route without transmitting the token or a packet.
-        let route = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-        route.set_broadcast(true)?;
-        if route.connect((subnet.broadcast(), cfg.port)).is_err() {
-            continue;
+    for &wait_ms in round_waits_ms {
+        let mut sent_any = false;
+        for &target in targets {
+            if sock.send_to(&probe, (target, port)).is_ok() {
+                sent_any = true;
+            }
         }
-        let SocketAddr::V4(local) = route.local_addr()? else {
+        if !sent_any {
+            break;
+        }
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        let mut reply = [0; 33];
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            sock.set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
+            match sock.recv_from(&mut reply) {
+                Ok((32, SocketAddr::V4(peer))) if peer.port() == port && accept_ip(*peer.ip()) => {
+                    if valid_reply(token, &probe, *peer.ip(), &reply[..32]) {
+                        return Ok(*peer.ip());
+                    }
+                }
+                Ok(_) => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "no verified Switch on a trusted subnet",
+    )
+    .into())
+}
+
+fn pick_local_ip(subnet: Subnet, hint: Option<Ipv4Addr>, port: u16) -> Option<Ipv4Addr> {
+    let mut candidates = Vec::with_capacity(2);
+    if let Some(ip) = hint.filter(|ip| subnet.contains(*ip)) {
+        candidates.push(ip);
+    }
+    candidates.push(subnet.broadcast());
+    for target in candidates {
+        let Ok(route) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
             continue;
         };
-        if !subnet.contains(*local.ip()) {
+        let _ = route.set_broadcast(true);
+        if route.connect((target, port)).is_err() {
             continue;
         }
-        let sock = UdpSocket::bind((*local.ip(), 0))?;
-        sock.set_broadcast(true)?;
+        if let Ok(SocketAddr::V4(local)) = route.local_addr()
+            && subnet.contains(*local.ip())
+        {
+            return Some(*local.ip());
+        }
+    }
+    None
+}
+
+fn discover(cfg: &LanConfig) -> HostResult<Ipv4Addr> {
+    let hint = cfg.host.as_ref().and_then(|s| s.parse::<Ipv4Addr>().ok());
+    const ROUND_WAITS_MS: [u64; 4] = [350, 500, 700, 900];
+    for subnet in profiles(&cfg.allow_cidr)? {
+        let Some(local_ip) = pick_local_ip(subnet, hint, cfg.port) else {
+            continue;
+        };
+        let sock = UdpSocket::bind((local_ip, 0))?;
+        let _ = sock.set_broadcast(true);
         sock.set_ttl(1)?;
-        for _ in 0..2 {
-            if let Some(ip) = hint.filter(|ip| subnet.contains(*ip)) {
-                let _ = sock.send_to(&probe, (ip, cfg.port));
-            }
-            if sock
-                .send_to(&probe, (subnet.broadcast(), cfg.port))
-                .is_err()
-                && !hint.is_some_and(|ip| subnet.contains(ip))
-            {
-                break;
-            }
-            let deadline = Instant::now() + Duration::from_millis(650);
-            let mut reply = [0; 33];
-            while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-                sock.set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
-                match sock.recv_from(&mut reply) {
-                    Ok((32, SocketAddr::V4(peer)))
-                        if peer.port() == cfg.port && subnet.contains(*peer.ip()) =>
-                    {
-                        if valid_reply(&cfg.token, &probe, *peer.ip(), &reply[..32]) {
-                            return Ok(*peer.ip());
-                        }
-                    }
-                    Ok(_) => continue,
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                        ) =>
-                    {
-                        break;
-                    }
-                    Err(e) => return Err(e.into()),
-                }
-            }
+        let mut targets = Vec::with_capacity(2);
+        if let Some(ip) = hint.filter(|ip| subnet.contains(*ip)) {
+            targets.push(ip);
+        }
+        let bcast = subnet.broadcast();
+        if !targets.contains(&bcast) {
+            targets.push(bcast);
+        }
+        if let Ok(found) = discover_on_socket(
+            &sock,
+            &cfg.token,
+            cfg.port,
+            &targets,
+            |ip| subnet.contains(ip),
+            &ROUND_WAITS_MS,
+        ) {
+            return Ok(found);
         }
     }
     Err(std::io::Error::new(
@@ -190,7 +240,7 @@ fn discover(cfg: &LanConfig) -> HostResult<Ipv4Addr> {
 
 fn config() -> HostResult<LanConfig> {
     let cfg: LanConfig = serde_json::from_slice(&fs::read(config_path()?)?)?;
-    if cfg.port < 1024 || cfg.token.len() < 16 || cfg.token.contains(['\r', '\n']) {
+    if cfg.port < 1024 || !valid_token(&cfg.token) {
         return Err("invalid LAN configuration".into());
     }
     Ok(cfg)
@@ -199,19 +249,37 @@ fn config() -> HostResult<LanConfig> {
 pub(crate) fn connect() -> HostResult<LanLink> {
     if let (Ok(host), Ok(token)) = (std::env::var("NX_LAN_HOST"), std::env::var("NX_LAN_TOKEN")) {
         let (ip, port) = parse_host_port(&host, DEFAULT_PORT)?;
-        if token.len() < 16 || token.contains(['\r', '\n']) {
+        if !valid_token(&token) {
             return Err("invalid LAN token".into());
         }
         return LanLink::connect(ip, port, &token);
     }
     let cfg = config()?;
-    LanLink::connect(discover(&cfg)?, cfg.port, &cfg.token)
+    let mut last_err = None;
+    for attempt in 0..2 {
+        match discover(&cfg).and_then(|ip| LanLink::connect(ip, cfg.port, &cfg.token)) {
+            Ok(link) => return Ok(link),
+            Err(e) if crate::classify_error(&*e) == crate::ExitKind::Refused => return Err(e),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt == 0 {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap())
 }
 
 fn save_config(cfg: &LanConfig) -> HostResult<PathBuf> {
     let path = config_path()?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
     let mut tmp = NamedTempFile::new_in(path.parent().ok_or("missing config dir")?)?;
     #[cfg(unix)]
@@ -230,26 +298,73 @@ pub(crate) struct LanLink {
     pub(crate) addr: SocketAddr,
 }
 
+fn write_all_deadline(stream: &TcpStream, mut bytes: &[u8], deadline: Instant) -> HostResult<()> {
+    let mut s = stream;
+    while !bytes.is_empty() {
+        let rem = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "LAN write timed out"))?;
+        stream.set_write_timeout(Some(rem))?;
+        match s.write(bytes) {
+            Ok(0) => return Err(crate::NxError::disconnected("LAN connection closed during write")),
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+fn read_exact_deadline(
+    stream: &TcpStream,
+    mut bytes: &mut [u8],
+    deadline: Instant,
+) -> HostResult<()> {
+    let mut s = stream;
+    while !bytes.is_empty() {
+        let rem = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "LAN read timed out"))?;
+        stream.set_read_timeout(Some(rem))?;
+        match s.read(bytes) {
+            Ok(0) => return Err(crate::NxError::disconnected("LAN connection closed unexpectedly")),
+            Ok(n) => bytes = &mut bytes[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
 impl LanLink {
-    pub(crate) fn connect(ip: Ipv4Addr, port: u16, token: &str) -> HostResult<Self> {
+    fn connect_once(ip: Ipv4Addr, port: u16, token: &str, deadline: Instant) -> HostResult<Self> {
         if !is_allowed_host_ip(ip) {
             return Err(format!("refusing LAN connection to non-private IP {ip}").into());
         }
+        if !valid_token(token) {
+            return Err("invalid LAN token".into());
+        }
+        let rem = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "LAN connect timed out"))?;
         let addr = SocketAddr::V4(SocketAddrV4::new(ip, port));
-        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(1500))?;
+        let stream = TcpStream::connect_timeout(&addr, rem.min(Duration::from_millis(2500)))?;
         stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        // Enforce one hard wall-clock deadline for the entire HTTP handshake (blocks trickle stalls).
+        let hs_deadline = (Instant::now() + Duration::from_secs(3)).min(deadline);
 
         let req = format!(
             "POST /session HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
         );
-        stream.write_all(req.as_bytes())?;
+        write_all_deadline(&stream, req.as_bytes(), hs_deadline)?;
 
         let mut resp = Vec::with_capacity(256);
         let mut byte = [0u8; 1];
         while resp.len() < 1024 {
-            stream.read_exact(&mut byte)?;
+            read_exact_deadline(&stream, &mut byte, hs_deadline)?;
             resp.push(byte[0]);
             if resp.ends_with(b"\r\n\r\n") {
                 break;
@@ -276,18 +391,34 @@ impl LanLink {
         Ok(Self { stream, addr })
     }
 
+    pub(crate) fn connect(ip: Ipv4Addr, port: u16, token: &str) -> HostResult<Self> {
+        let total_deadline = Instant::now() + Duration::from_secs(8);
+        let mut last_err = None;
+        for attempt in 0..3 {
+            match Self::connect_once(ip, port, token, total_deadline) {
+                Ok(link) => return Ok(link),
+                // Retry only transient disconnect/reset/timeout during session establishment
+                // (before any command frame is sent); never retry 401/403 or protocol errors.
+                Err(e) if crate::classify_error(&*e) == crate::ExitKind::Disconnected => {
+                    last_err = Some(e);
+                    if attempt < 2 && Instant::now() + Duration::from_millis(250) < total_deadline {
+                        std::thread::sleep(Duration::from_millis(200 * (attempt + 1)));
+                    } else {
+                        break;
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap())
+    }
+
     pub(crate) fn send(&self, bytes: &[u8], timeout: Duration) -> HostResult<()> {
-        let mut s = &self.stream;
-        self.stream.set_write_timeout(Some(timeout))?;
-        s.write_all(bytes)?;
-        Ok(())
+        write_all_deadline(&self.stream, bytes, Instant::now() + timeout)
     }
 
     pub(crate) fn recv_exact(&self, bytes: &mut [u8], timeout: Duration) -> HostResult<()> {
-        let mut s = &self.stream;
-        self.stream.set_read_timeout(Some(timeout))?;
-        s.read_exact(bytes)?;
-        Ok(())
+        read_exact_deadline(&self.stream, bytes, Instant::now() + timeout)
     }
 
     pub(crate) fn exchange(
@@ -296,16 +427,17 @@ impl LanLink {
         reply: &mut [u8],
         timeout: Duration,
     ) -> HostResult<usize> {
+        let deadline = Instant::now() + timeout;
         let len = u32::try_from(req.len())?;
-        self.send(&len.to_le_bytes(), timeout)?;
-        self.send(req, timeout)?;
+        write_all_deadline(&self.stream, &len.to_le_bytes(), deadline)?;
+        write_all_deadline(&self.stream, req, deadline)?;
         let mut rlen_buf = [0u8; 4];
-        self.recv_exact(&mut rlen_buf, timeout)?;
+        read_exact_deadline(&self.stream, &mut rlen_buf, deadline)?;
         let rlen = u32::from_le_bytes(rlen_buf) as usize;
         if rlen == 0 || rlen > reply.len() {
             return Err("invalid LAN reply frame size".into());
         }
-        self.recv_exact(&mut reply[..rlen], timeout)?;
+        read_exact_deadline(&self.stream, &mut reply[..rlen], deadline)?;
         Ok(rlen)
     }
 }
@@ -419,10 +551,21 @@ pub fn lan_setup(cidr: &str, port: u16, host_ip: Option<&str>) -> HostResult<Val
     }))
 }
 
+fn validate_host_in_allow_cidr(ip: Ipv4Addr, allow_cidr: &str) -> HostResult<()> {
+    let subnets = profiles(allow_cidr)?;
+    if !subnets.iter().any(|s| s.contains(ip)) {
+        return Err(crate::NxError::refused(format!(
+            "LAN host {ip} is outside configured allow_cidr ({allow_cidr})"
+        )));
+    }
+    Ok(())
+}
+
 pub fn lan_set_host(spec: &str) -> HostResult<Value> {
     let path = config_path()?;
     let mut cfg: LanConfig = serde_json::from_str(&fs::read_to_string(&path)?)?;
     let (ip, port) = parse_host_port(spec, cfg.port)?;
+    validate_host_in_allow_cidr(ip, &cfg.allow_cidr)?;
     cfg.host = Some(ip.to_string());
     cfg.port = port;
     save_config(&cfg)?;
@@ -545,5 +688,97 @@ mod tests {
         assert_eq!(rep[20], 99);
         assert_eq!(rep[23], 5);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn discovery_recovers_from_packet_loss_and_ip_change() {
+        let token = "discover-fault-test-token-012345";
+        // 1. Packet loss: responder drops the first 2 UDP probes and replies on probe #3.
+        let srv1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port1 = srv1.local_addr().unwrap().port();
+        srv1.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let t1 = std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            for attempt in 0..3 {
+                let (n, peer) = srv1.recv_from(&mut buf).unwrap();
+                assert_eq!(n, 24);
+                if attempt < 2 {
+                    continue; // Simulate dropped UDP discovery packets.
+                }
+                let mut mac = Hmac::<Sha256>::new_from_slice(token.as_bytes()).unwrap();
+                mac.update(&buf[..24]);
+                mac.update(&Ipv4Addr::new(127, 0, 0, 1).octets());
+                srv1.send_to(&mac.finalize().into_bytes(), peer).unwrap();
+            }
+        });
+        let cli1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let found1 = discover_on_socket(
+            &cli1,
+            token,
+            port1,
+            &[Ipv4Addr::new(127, 0, 0, 1)],
+            |ip| ip.is_loopback(),
+            &[120, 120, 300, 300],
+        )
+        .unwrap();
+        assert_eq!(found1, Ipv4Addr::new(127, 0, 0, 1));
+        t1.join().unwrap();
+
+        // 2. Address change: stale hint 127.0.0.1 is silent, Switch moved to 127.0.0.2.
+        let srv2 = UdpSocket::bind("127.0.0.2:0").unwrap();
+        let port2 = srv2.local_addr().unwrap().port();
+        srv2.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let t2 = std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            let (n, peer) = srv2.recv_from(&mut buf).unwrap();
+            assert_eq!(n, 24);
+            let mut mac = Hmac::<Sha256>::new_from_slice(token.as_bytes()).unwrap();
+            mac.update(&buf[..24]);
+            mac.update(&Ipv4Addr::new(127, 0, 0, 2).octets());
+            srv2.send_to(&mac.finalize().into_bytes(), peer).unwrap();
+        });
+        let cli2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let found2 = discover_on_socket(
+            &cli2,
+            token,
+            port2,
+            &[Ipv4Addr::new(127, 0, 0, 1), Ipv4Addr::new(127, 0, 0, 2)],
+            |ip| ip.is_loopback(),
+            &[200, 200],
+        )
+        .unwrap();
+        assert_eq!(found2, Ipv4Addr::new(127, 0, 0, 2));
+        t2.join().unwrap();
+    }
+
+    #[test]
+    fn token_and_host_subnet_validation_and_trickle_deadline() {
+        assert!(valid_token("0123456789abcdef0123456789abcdef"));
+        assert!(!valid_token("short"));
+        assert!(!valid_token("has space inside token 1234"));
+        assert!(!valid_token("has\nnewline-token-1234"));
+        assert!(validate_host_in_allow_cidr(Ipv4Addr::new(192, 168, 1, 50), "192.168.1.0/24").is_ok());
+        assert!(validate_host_in_allow_cidr(Ipv4Addr::new(10, 0, 0, 5), "192.168.1.0/24").is_err());
+
+        // Total deadline stops a trickle peer that sends 1 byte every 80ms (> 250ms total).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let trickle = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            for _ in 0..20 {
+                if s.write_all(b"x").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+        });
+        let cli = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut buf = [0u8; 20];
+        let t0 = Instant::now();
+        let err = read_exact_deadline(&cli, &mut buf, t0 + Duration::from_millis(250)).unwrap_err();
+        assert_eq!(crate::classify_error(&*err), crate::ExitKind::Disconnected);
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        drop(cli);
+        trickle.join().unwrap();
     }
 }

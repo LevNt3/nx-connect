@@ -87,7 +87,8 @@ pub(crate) fn classify_error(err: &(dyn Error + 'static)) -> ExitKind {
             NotFound => ExitKind::NotFound,
             PermissionDenied | AlreadyExists => ExitKind::Refused,
             ConnectionRefused | ConnectionReset | ConnectionAborted | NotConnected
-            | BrokenPipe | TimedOut | UnexpectedEof | HostUnreachable | NetworkUnreachable => {
+            | BrokenPipe | TimedOut | WouldBlock | UnexpectedEof | HostUnreachable
+            | NetworkUnreachable => {
                 ExitKind::Disconnected
             }
             _ => ExitKind::General,

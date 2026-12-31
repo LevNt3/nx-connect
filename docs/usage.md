@@ -223,4 +223,4 @@ Connect both devices to the same enrolled Wi-Fi network. Unplug USB and run `nx-
 - **Trust** is based on subnet, not Wi-Fi name. Unrelated networks can use the same subnet. Discovery does not encrypt the HTTP session. Use private networks you trust and never forward the port.
 - **Overrides** include `NX_TRANSPORT=usb` and `NX_TRANSPORT=lan`. Setting both `NX_LAN_HOST` and `NX_LAN_TOKEN` bypasses discovery and sends the token directly to that address. Use this only with a verified address.
 
-To turn Wi-Fi control off, remove `/config/nx-connect/lan.ini` from the SD card and restart the console. Remove `~/.config/nx-connect/lan.json` on your computer if you no longer need the credentials. Never include these files in a bug report.
+To turn Wi-Fi control off, remove `/config/nx-connect/lan.ini` from the SD card over USB (Wi-Fi sessions refuse access to `/config/nx-connect`) and restart the console. Remove `~/.config/nx-connect/lan.json` on your computer if you no longer need the credentials. Never include these files in a bug report.

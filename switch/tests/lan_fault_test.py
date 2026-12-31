@@ -328,8 +328,8 @@ def run_suite(nx_bin: Path, server_bin: Path, allow_failures: bool = False):
                 proxy.close()
                 srv.close()
 
-            # Drop reply right after REPLACE's FINISH (op 5) using --sd-backup so no GET precedes REPLACE
-            srv2 = E2EServer(server_bin, sd, ["--drop-after-op", "5"])
+            # Drop reply right after REPLACE_SET commit (op 29)
+            srv2 = E2EServer(server_bin, sd, ["--drop-after-op", "29"])
             try:
                 r2 = run_nx(
                     nx_bin,
