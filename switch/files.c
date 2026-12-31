@@ -35,6 +35,10 @@ void file_reset(void) {
     memset(&tx, 0, sizeof tx);
 }
 
+bool file_active(void) {
+    return tx.opened || tx.listing || tx.hashing;
+}
+
 static void reset(void) {
     file_reset();
 }
@@ -139,6 +143,21 @@ static bool protected_path(const char *path) {
            has_short_name_in(path + 1, top_len);
 }
 
+// LAN sessions must not read or modify /config/nx-connect (holds shared Bearer token).
+// USB lan-setup keeps full access while !lan_is_active().
+static bool lan_restricted_path(const char *path) {
+    if (!lan_is_active()) return false;
+    static const char *const secret_roots[] = {"/config/nx-connect"};
+    static const char *const cfg_root[] = {"/config"};
+    if (under(path, secret_roots, 1)) return true;
+    // Block FAT 8.3 short-name aliases under /config/ such as /config/NX-CON~1/lan.ini.
+    if (under(path, cfg_root, 1) && path[7] == '/') {
+        size_t seg_len = strcspn(path + 8, "/");
+        if (has_short_name_in(path + 8, seg_len)) return true;
+    }
+    return false;
+}
+
 // Port boot files may be replaced. Anything Atmosphere or Hekate needs to start may not.
 static bool replaceable(const char *path) {
     static const char *const roots[] = {"/switchroot", "/bootloader/ini", "/EFI"};
@@ -181,6 +200,8 @@ static Result manage(u8 op, u64 id, u64 split, u8 *p, u32 len, u32 *out) {
     reset();
     memcpy(tx.path, path, first);
     if (op == MOVE) memcpy(tx.temp, path + first, len - first);
+    if (lan_restricted_path(tx.path) || (op == MOVE && lan_restricted_path(tx.temp)))
+        return PROTECTED;
     // A new folder destroys nothing, and a port's first install needs its own.
     if (op == MKDIR ? !replaceable(tx.path)
                     : op != LIST && (protected_path(tx.path) || protected_path(tx.temp))) return PROTECTED;
@@ -212,6 +233,7 @@ static Result begin(u8 op, u64 id, u64 size, const u8 *path, u32 len) {
     tx.upload = op != GET;
     tx.replace = op == REPLACE;
     memcpy(tx.path, path, len);
+    if (lan_restricted_path(tx.path)) return PROTECTED;
     if (tx.replace && !replaceable(tx.path)) return PROTECTED;
     sha256ContextCreate(&tx.sha);
     Result rc = mount_sd();
@@ -462,7 +484,7 @@ static Result replace_set(const u8 *data, u32 len) {
     for (u8 i = 0; i < count * 3; ++i) {
         Result rc = next_cstr(data, len, &pos, &paths[i]);
         if (R_FAILED(rc)) return rc;
-        if (!replaceable(paths[i])) return PROTECTED;
+        if (!replaceable(paths[i]) || lan_restricted_path(paths[i])) return PROTECTED;
         if (has_short_name(paths[i])) return INVALID;
         for (u8 j = 0; j < i; ++j) {
             if (paths_overlap(paths[i], paths[j])) return INVALID;
@@ -615,6 +637,7 @@ static Result process(u8 *p, u32 *out) {
             if (!valid_path(p + 32, len)) return INVALID;
             reset();
             memcpy(tx.path, p + 32, len);
+            if (lan_restricted_path(tx.path)) return PROTECTED;
             Result rc = mount_sd();
             if (R_FAILED(rc)) return rc;
             FsDirEntryType type;

@@ -6,7 +6,7 @@ CC := aarch64-none-elf-gcc
 .PHONY: all test e2e
 all: $(OUT)/exefs.nsp
 
-$(OUT)/exefs.nsp: main.c files.c dev.c install.c lan.c lock.c screen.c dev.h files.h foreground.h install.h lan.h screen.h npdm.json package.py Makefile
+$(OUT)/exefs.nsp: main.c files.c dev.c install.c lan.c lock.c screen.c dev.h files.h foreground.h install.h lan.h lan_proto.h screen.h npdm.json package.py Makefile
 	mkdir -p build/exefs $(OUT)/flags
 	$(CC) -Os -Wall -Wextra -Werror -fPIE -ffunction-sections -fdata-sections \
 		-march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -D__SWITCH__ \

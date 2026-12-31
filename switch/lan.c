@@ -1,4 +1,5 @@
 #include "lan.h"
+#include "lan_proto.h"
 #include "files.h"
 #include "install.h"
 #include <arpa/inet.h>
@@ -71,35 +72,6 @@ bool io_read_exact(void *buf, size_t len) {
     return true;
 }
 
-static bool is_private_ipv4(u32 ip) {
-    // RFC1918 only: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16.
-    return ((ip & 0xff000000u) == 0x0a000000u) ||
-           ((ip & 0xfff00000u) == 0xac100000u) ||
-           ((ip & 0xffff0000u) == 0xc0a80000u);
-}
-
-static bool parse_cidr(const char *s, u32 *net_out, u32 *mask_out) {
-    unsigned a, b, c, d, prefix;
-    char extra;
-    if (sscanf(s, "%u.%u.%u.%u/%u%c", &a, &b, &c, &d, &prefix, &extra) != 5) return false;
-    if (a > 255 || b > 255 || c > 255 || d > 255 || prefix < 8 || prefix > 32) return false;
-    u32 ip = (a << 24) | (b << 16) | (c << 8) | d;
-    u32 mask = prefix == 32 ? 0xffffffffu : (~0u << (32 - prefix));
-    u32 net = ip & mask;
-    // Both the network base and broadcast must stay inside RFC1918 private space.
-    if (!is_private_ipv4(net) || !is_private_ipv4(net | ~mask)) return false;
-    *net_out = net;
-    *mask_out = mask;
-    return true;
-}
-
-static bool const_time_eq(const char *a, size_t alen, const char *b, size_t blen) {
-    if (alen != blen) return false;
-    u8 diff = 0;
-    for (size_t i = 0; i < alen; ++i) diff |= (u8)(a[i] ^ b[i]);
-    return diff == 0;
-}
-
 static void trim_line(char *s) {
     size_t n = strlen(s);
     while (n && (s[n - 1] == '\r' || s[n - 1] == '\n' || s[n - 1] == ' ' || s[n - 1] == '\t'))
@@ -155,13 +127,12 @@ static bool load_lan_config(void) {
                 if (!strcasecmp(p, "enabled")) {
                     enabled = !strcmp(val, "1") || !strcasecmp(val, "true");
                 } else if (!strcasecmp(p, "port")) {
-                    long v = strtol(val, NULL, 10);
-                    if (v >= 1024 && v <= 65535) port = (u16)v;
+                    nx_parse_port(val, &port);
                 } else if (!strcasecmp(p, "token")) {
                     size_t n = strlen(val);
-                    if (n >= 16 && n < sizeof(tok)) memcpy(tok, val, n + 1);
+                    if (nx_valid_token(val, n) && n < sizeof(tok)) memcpy(tok, val, n + 1);
                 } else if (!strcasecmp(p, "allow_cidr")) {
-                    if (count == 8 || !parse_cidr(val, &profiles[count].net, &profiles[count].mask))
+                    if (count == 8 || !nx_parse_cidr(val, &profiles[count].net, &profiles[count].mask))
                         return false;
                     count++;
                 }
@@ -180,6 +151,9 @@ static bool load_lan_config(void) {
     return true;
 }
 
+static u32 current_ip(void);
+static void discovery_reply(int fd);
+
 static void send_http(int fd, const char *status, const char *ctype, const char *body) {
     char resp[512];
     int blen = body ? (int)strlen(body) : 0;
@@ -187,65 +161,19 @@ static void send_http(int fd, const char *status, const char *ctype, const char 
         "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
         status, ctype, blen, body ? body : "");
     if (n > 0 && n < (int)sizeof resp) {
-        size_t sent = 0;
-        while (sent < (size_t)n) {
-            ssize_t w = send(fd, resp + sent, (size_t)n - sent, 0);
-            if (w <= 0) break;
-            sent += (size_t)w;
-        }
+        nx_send_all_timeout(fd, resp, (size_t)n, 2000);
     }
 }
 
-static bool recv_http_headers(int fd, char *buf, size_t cap) {
-    size_t pos = 0;
-    while (pos + 1 < cap) {
-        ssize_t n = recv(fd, buf + pos, cap - 1 - pos, 0);
-        if (n <= 0) return false;
-        pos += (size_t)n;
-        buf[pos] = 0;
-        if (strstr(buf, "\r\n\r\n")) return true;
-    }
-    return false;
-}
-
-static bool check_bearer_auth(const char *headers) {
-    const char *p = strstr(headers, "\r\n");
-    if (!p) return false;
-    p += 2;
-    while (*p && !(p[0] == '\r' && p[1] == '\n')) {
-        const char *eol = strstr(p, "\r\n");
-        if (!eol) break;
-        if ((size_t)(eol - p) > 21 && !strncasecmp(p, "Authorization:", 14)) {
-            const char *v = p + 14;
-            while (v < eol && (*v == ' ' || *v == '\t')) v++;
-            if ((size_t)(eol - v) > 7 && !strncasecmp(v, "Bearer ", 7)) {
-                v += 7;
-                while (v < eol && (*v == ' ' || *v == '\t')) v++;
-                const char *end = eol;
-                while (end > v && (end[-1] == ' ' || end[-1] == '\t')) end--;
-                return const_time_eq(v, (size_t)(end - v), g_token, g_token_len);
-            }
-        }
-        p = eol + 2;
-    }
-    return false;
-}
-
-static void handle_client(int fd) {
-    struct timeval tv = {.tv_sec = 15, .tv_usec = 0};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-    int one = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-
+static void handle_client(int fd, int udp_fd, int srv_fd, u32 bind_ip) {
     char hdr[1024];
-    if (!recv_http_headers(fd, hdr, sizeof hdr)) return;
-    if (!check_bearer_auth(hdr)) {
+    if (!nx_recv_http_headers(fd, hdr, sizeof hdr, 2000, udp_fd, discovery_reply)) return;
+    if (!nx_check_bearer_auth(hdr, g_token, g_token_len)) {
         send_http(fd, "401 Unauthorized", "application/json", "{\"error\":\"unauthorized\"}");
         return;
     }
 
-    if (!strncmp(hdr, "GET /status ", 12)) {
+    if (nx_check_request_line(hdr, "GET /status")) {
         u8 st[24] = {0};
         memcpy(st, "NXSTAT0100000000", 16);
         fill_status_packet(st);
@@ -267,18 +195,59 @@ static void handle_client(int fd) {
         return;
     }
 
-    if (strncmp(hdr, "POST /session ", 14)) {
+    if (!nx_check_request_line(hdr, "POST /session")) {
         send_http(fd, "404 Not Found", "application/json", "{\"error\":\"not found\"}");
         return;
     }
 
     static const char ok[] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
-    if (send(fd, ok, sizeof(ok) - 1, 0) != (ssize_t)(sizeof(ok) - 1)) return;
+    if (!nx_send_all_timeout(fd, ok, sizeof(ok) - 1, 2000)) return;
 
-    // Hold io_lock for the duration of this framed session so USB and LAN never interleave.
-    lan_lock();
-    g_active_sock = fd;
+    struct timeval tv = {.tv_sec = 20, .tv_usec = 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one);
+
+    bool locked = false;
     for (;;) {
+        // Release io_lock between commands whenever no multi-step transfer is active so USB,
+        // UDP discovery, and new LAN clients are never stalled by an idle or half-open socket.
+        if (locked && !file_active() && !install_active()) {
+            g_active_sock = -1;
+            lan_unlock();
+            locked = false;
+        }
+        int64_t deadline = nx_mono_ms() + (locked ? 20000 : 5000);
+        bool ready_fd = false;
+        while (!ready_fd) {
+            int64_t left = deadline - nx_mono_ms();
+            if (left <= 0) break;
+            int slice = left > 500 ? 500 : (int)left;
+            struct pollfd pfds[3];
+            nfds_t nfds = 1;
+            pfds[0] = (struct pollfd){fd, POLLIN, 0};
+            int udp_idx = -1, srv_idx = -1;
+            if (udp_fd >= 0) { udp_idx = (int)nfds; pfds[nfds++] = (struct pollfd){udp_fd, POLLIN, 0}; }
+            if (!locked && srv_fd >= 0) { srv_idx = (int)nfds; pfds[nfds++] = (struct pollfd){srv_fd, POLLIN, 0}; }
+            int r = poll(pfds, nfds, slice);
+            if (r < 0 && errno == EINTR) continue;
+            if (r < 0) break;
+            if (udp_idx >= 0 && (pfds[udp_idx].revents & POLLIN)) discovery_reply(udp_fd);
+            if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
+                ready_fd = true;
+                break;
+            }
+            // Preempt an idle/zombie TCP socket immediately when a new client connects.
+            if (srv_idx >= 0 && (pfds[srv_idx].revents & POLLIN)) break;
+            if (current_ip() != bind_ip) break;
+        }
+        if (!ready_fd) break;
+        if (!locked) {
+            lan_lock();
+            g_active_sock = fd;
+            locked = true;
+        }
         u32 flen = 0;
         if (!io_read_exact(&flen, 4)) break;
         if (flen == 0 || flen > CONTROL_SIZE) break;
@@ -295,10 +264,12 @@ static void handle_client(int fd) {
         }
         break;
     }
-    file_reset();
-    install_reset();
-    g_active_sock = -1;
-    lan_unlock();
+    if (locked) {
+        file_reset();
+        install_reset();
+        g_active_sock = -1;
+        lan_unlock();
+    }
 }
 
 static bool trusted_pair(u32 local, u32 peer) {
@@ -397,11 +368,16 @@ static void lan_worker(void *arg) {
         }
         g_lan_listening = 1;
         struct pollfd fds[] = {{srv, POLLIN, 0}, {udp, POLLIN, 0}};
+        int64_t last_ip_check = nx_mono_ms();
         for (;;) {
-            int ready = poll(fds, 2, 3000);
+            int ready = poll(fds, 2, 1000);
             if (ready < 0 && errno == EINTR) continue;
             if (ready < 0 || ((fds[0].revents | fds[1].revents) & (POLLERR | POLLHUP | POLLNVAL))) break;
-            if (!ready && current_ip() != ip) break;
+            int64_t now = nx_mono_ms();
+            if (!ready || now - last_ip_check >= 1000) {
+                last_ip_check = now;
+                if (current_ip() != ip) break;
+            }
             if (fds[1].revents & POLLIN) discovery_reply(udp);
             if (!(fds[0].revents & POLLIN)) continue;
             struct sockaddr_in peer = {0};
@@ -411,9 +387,15 @@ static void lan_worker(void *arg) {
                 if (errno == EINTR) continue;
                 break;
             }
+            // Bound every accepted socket immediately so rejected 403 peers cannot block lan_worker.
+            struct timeval pre_tv = {.tv_sec = 2, .tv_usec = 0};
+            setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &pre_tv, sizeof pre_tv);
+            setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, &pre_tv, sizeof pre_tv);
+            int one = 1;
+            setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
             u32 peer_ip = ntohl(peer.sin_addr.s_addr);
             if (trusted_pair(ntohl(current_ip()), peer_ip))
-                handle_client(cli);
+                handle_client(cli, udp, srv, ip);
             else
                 send_http(cli, "403 Forbidden", "application/json", "{\"error\":\"forbidden\"}");
             close(cli);
@@ -421,7 +403,9 @@ static void lan_worker(void *arg) {
         g_lan_listening = 0;
         close(udp);
         close(srv);
-        svcSleepThread(2000000000ULL);
+        // Fast-poll briefly after sleep/wake or DHCP lease renewal before backing off to 3 s.
+        fast_polls = 30;
+        svcSleepThread(500000000ULL);
     }
 }
 

@@ -4,6 +4,7 @@
 #include "../files.h"
 #include "../install.h"
 #include "../lan.h"
+#include "../lan_proto.h"
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
@@ -422,18 +423,6 @@ static void fill_status(u8 *buf) {
     buf[23] = g_cap;
 }
 
-static bool recv_http_headers(int fd, char *buf, size_t cap) {
-    size_t pos = 0;
-    while (pos + 1 < cap) {
-        ssize_t n = recv(fd, buf + pos, cap - 1 - pos, 0);
-        if (n <= 0) return false;
-        pos += (size_t)n;
-        buf[pos] = 0;
-        if (strstr(buf, "\r\n\r\n")) return true;
-    }
-    return false;
-}
-
 static bool apply_corrupt_reply(int fd, const u8 *req, size_t flen) {
     if (!g_corrupt_mode[0]) return false;
     char mode[64];
@@ -490,14 +479,17 @@ static bool apply_corrupt_reply(int fd, const u8 *req, size_t flen) {
     return false;
 }
 
-static void handle_client(int fd) {
+static void handle_client(int fd, int srv_fd) {
     char hdr[1024];
-    if (!recv_http_headers(fd, hdr, sizeof hdr)) return;
-    char want_auth[200];
-    snprintf(want_auth, sizeof want_auth, "Authorization: Bearer %s\r\n", g_token);
-    if (!strstr(hdr, want_auth)) {
+    if (!nx_recv_http_headers(fd, hdr, sizeof hdr, 2000, -1, NULL)) return;
+    if (!nx_check_bearer_auth(hdr, g_token, strlen(g_token))) {
         const char *r = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n";
-        raw_send_all(fd, r, strlen(r));
+        nx_send_all_timeout(fd, r, strlen(r), 2000);
+        return;
+    }
+    if (!nx_check_request_line(hdr, "POST /session")) {
+        const char *r = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+        nx_send_all_timeout(fd, r, strlen(r), 2000);
         return;
     }
     if (!strcmp(g_corrupt_mode, "unterminated_http")) {
@@ -505,14 +497,25 @@ static void handle_client(int fd) {
         char junk[1025];
         memset(junk, 'A', sizeof junk - 1);
         memcpy(junk, "HTTP/1.1 200 OK\r\nX-Pad: ", 24);
-        raw_send_all(fd, junk, 1024);
+        nx_send_all_timeout(fd, junk, 1024, 2000);
         return;
     }
     const char *ok = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
-    if (!raw_send_all(fd, ok, strlen(ok))) return;
+    if (!nx_send_all_timeout(fd, ok, strlen(ok), 2000)) return;
 
     g_sock = fd;
     for (;;) {
+        // Mirror switch/lan.c: preempt an idle/zombie TCP session when a new client connects.
+        if (!file_active() && srv_fd >= 0) {
+            struct pollfd pfds[2] = {{fd, POLLIN, 0}, {srv_fd, POLLIN, 0}};
+            int r = poll(pfds, 2, 5000);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            if (!(pfds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) &&
+                (pfds[1].revents & POLLIN)) {
+                break;
+            }
+        }
         u32 flen = 0;
         if (!io_read_exact(&flen, 4)) break;
         if (flen == 0 || flen > CONTROL_SIZE) break;
@@ -599,7 +602,7 @@ int main(int argc, char **argv) {
         if (cli < 0) { if (errno == EINTR) continue; break; }
         int one = 1;
         setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-        handle_client(cli);
+        handle_client(cli, srv);
         close(cli);
     }
     close(srv);

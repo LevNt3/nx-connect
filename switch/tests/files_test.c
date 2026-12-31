@@ -2,6 +2,7 @@
 #include "../dev.h"
 #include "../files.h"
 #include "../foreground.h"
+#include "../lan_proto.h"
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,7 +10,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-enum { PUT = 1, GET = 2, FINISH = 5, ABORT = 6, MKDIR = 9, MOVE = 10, REMOVE = 11, REPLACE = 26, HASH = 27, SYS_INFO = 28, REPLACE_SET = 29 };
+enum { PUT = 1, GET = 2, FINISH = 5, ABORT = 6, LIST = 7, MKDIR = 9, MOVE = 10, REMOVE = 11, REPLACE = 26, HASH = 27, SYS_INFO = 28, REPLACE_SET = 29 };
 enum { INVALID = 0xff000001, EXISTS, MISMATCH, NO_SPACE, PROTECTED, MISSING = 0x202, IO_FAILED = 0x1234 };
 
 static char root[128];
@@ -107,9 +108,16 @@ Result usbCommsWriteAsync(const void *buf, size_t n, u32 *urb, u32 iface) {
 Result usbCommsGetWriteResult(u32 urb, u32 *sent, u32 iface) { (void)urb; (void)iface; *sent = last; return 0; }
 size_t usbCommsWrite(const void *buf, size_t n) { memcpy(reply, buf, n); return n; }
 
-bool lan_is_active(void) { return false; }
+static bool mock_lan_active;
+bool lan_is_active(void) { return mock_lan_active; }
 bool io_read_exact(void *buf, size_t n) { (void)buf; (void)n; return false; }
-bool io_write_all(const void *buf, size_t n) { (void)buf; (void)n; return false; }
+bool io_write_all(const void *buf, size_t n) {
+    if (mock_lan_active) {
+        if (n <= sizeof reply) memcpy(reply, buf, n);
+        return true;
+    }
+    (void)buf; (void)n; return false;
+}
 Result lan_get_info(u8 out[8]) { (void)out; return IO_FAILED; }
 static u64 mock_title_id;
 static u8 mock_flags = 1;
@@ -576,6 +584,75 @@ static void foreground_classification_tests(void) {
     CHECK(nx_classify_foreground(mock_proc_running, &ps, false, true) == 3);
 }
 
+static void lan_proto_and_acl_tests(void) {
+    // Token, port, CIDR, constant-time compare, request line, and Bearer auth validation.
+    const char *tok = "0123456789abcdef0123456789abcdef";
+    CHECK(nx_valid_token(tok, strlen(tok)));
+    CHECK(!nx_valid_token("short-token", 11));
+    CHECK(!nx_valid_token("token with spaces 1234", 22));
+    CHECK(!nx_valid_token("token\r\nInjected: 1", 18));
+    CHECK(nx_const_time_eq(tok, 32, tok, 32));
+    CHECK(!nx_const_time_eq(tok, 31, tok, 32));
+    CHECK(!nx_const_time_eq("X123456789abcdef0123456789abcdef", 32, tok, 32));
+
+    uint16_t port = 0;
+    CHECK(nx_parse_port("7331", &port) && port == 7331);
+    CHECK(!nx_parse_port("7331abc", &port));
+    CHECK(!nx_parse_port("80", &port));
+    CHECK(!nx_parse_port("70000", &port));
+
+    uint32_t net = 0, mask = 0;
+    CHECK(nx_parse_cidr("192.168.1.42/24", &net, &mask) && net == 0xc0a80100u);
+    CHECK(!nx_parse_cidr("192.168.0.0/15", &net, &mask));
+    CHECK(!nx_parse_cidr("8.8.8.0/24", &net, &mask));
+
+    CHECK(nx_check_request_line("POST /session HTTP/1.1\r\nHost: x\r\n\r\n", "POST /session"));
+    CHECK(!nx_check_request_line("POST /session evil\r\n\r\n", "POST /session"));
+    CHECK(nx_check_bearer_auth("POST /session HTTP/1.1\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\n\r\n", tok, 32));
+    CHECK(!nx_check_bearer_auth("POST /session HTTP/1.1\r\nAuthorization: Bearer wrong-token-0000\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\n\r\n", tok, 32));
+
+    // HTTP header reader: preserves pipelined bytes after \r\n\r\n, rejects NUL, enforces deadline.
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    const char *pipelined = "POST /session HTTP/1.1\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\n\r\nTAIL";
+    CHECK(send(sv[0], pipelined, strlen(pipelined), 0) == (ssize_t)strlen(pipelined));
+    char hdr[256] = {0};
+    CHECK(nx_recv_http_headers(sv[1], hdr, sizeof hdr, 1000, -1, NULL));
+    char tail[4] = {0};
+    CHECK(recv(sv[1], tail, 4, 0) == 4 && !memcmp(tail, "TAIL", 4));
+    close(sv[0]); close(sv[1]);
+
+    // Embedded NUL byte rejected immediately.
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    const char nul_hdr[] = "POST /session\0 HTTP/1.1\r\n\r\n";
+    CHECK(send(sv[0], nul_hdr, sizeof nul_hdr - 1, 0) == (ssize_t)(sizeof nul_hdr - 1));
+    CHECK(!nx_recv_http_headers(sv[1], hdr, sizeof hdr, 1000, -1, NULL));
+    close(sv[0]); close(sv[1]);
+
+    // Slowloris trickle stalls out at wall-clock deadline (~120ms).
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    CHECK(send(sv[0], "POST ", 5, 0) == 5);
+    int64_t t0 = nx_mono_ms();
+    CHECK(!nx_recv_http_headers(sv[1], hdr, sizeof hdr, 120, -1, NULL));
+    int64_t elapsed = nx_mono_ms() - t0;
+    CHECK(elapsed >= 100 && elapsed < 1000);
+    close(sv[0]); close(sv[1]);
+
+    // LAN ACL: /config/nx-connect/lan.ini accessible over USB (lan-setup), blocked over LAN.
+    CHECK(control(MKDIR, 0, "/config", 7) == 0);
+    CHECK(control(MKDIR, 0, "/config/nx-connect", 18) == 0);
+    CHECK(send_new(PUT, "/config/nx-connect/lan.ini", false, sizeof new_data) == 0);
+    mock_lan_active = true;
+    CHECK(control(GET, 0, "/config/nx-connect/lan.ini", 26) == PROTECTED);
+    CHECK(control(HASH, 0, "/config/nx-connect/lan.ini", 26) == PROTECTED);
+    CHECK(control(REMOVE, 0, "/config/nx-connect/lan.ini", 26) == PROTECTED);
+    CHECK(control(REPLACE, sizeof new_data, "/config/nx-connect/lan.ini", 26) == PROTECTED);
+    CHECK(control(GET, 0, "/config/NX-CON~1/lan.ini", 24) == PROTECTED);
+    CHECK(control(LIST, 0, "/config/nx-connect", 18) == PROTECTED);
+    mock_lan_active = false;
+    CHECK(control(REMOVE, 0, "/config/nx-connect/lan.ini", 26) == 0);
+}
+
 int main(void) {
     static const char file[] = "/switchroot/w/bl33.bin";
     strcpy(root, "/tmp/nx-files-test-XXXXXX");
@@ -635,6 +712,7 @@ int main(void) {
     hash_and_sys_info();
     replace_set_tests();
     foreground_classification_tests();
+    lan_proto_and_acl_tests();
 
     // Protocol 12: EXT_STATUS (48 B), SYS_INFO backward compat (25 B), and APP_CLOSE routing.
     mock_title_id = 0x0100cd801ce5e000ULL;
