@@ -481,15 +481,20 @@ static bool apply_corrupt_reply(int fd, const u8 *req, size_t flen) {
 
 static void handle_client(int fd, int srv_fd) {
     char hdr[1024];
-    if (!nx_recv_http_headers(fd, hdr, sizeof hdr, 2000, -1, NULL)) return;
+    if (!nx_recv_http_headers(fd, hdr, sizeof hdr, 2000, -1, NULL)) {
+        close(fd);
+        return;
+    }
     if (!nx_check_bearer_auth(hdr, g_token, strlen(g_token))) {
         const char *r = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n";
         nx_send_all_timeout(fd, r, strlen(r), 2000);
+        close(fd);
         return;
     }
     if (!nx_check_request_line(hdr, "POST /session")) {
         const char *r = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
         nx_send_all_timeout(fd, r, strlen(r), 2000);
+        close(fd);
         return;
     }
     if (!strcmp(g_corrupt_mode, "unterminated_http")) {
@@ -498,23 +503,78 @@ static void handle_client(int fd, int srv_fd) {
         memset(junk, 'A', sizeof junk - 1);
         memcpy(junk, "HTTP/1.1 200 OK\r\nX-Pad: ", 24);
         nx_send_all_timeout(fd, junk, 1024, 2000);
+        close(fd);
         return;
     }
     const char *ok = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
-    if (!nx_send_all_timeout(fd, ok, strlen(ok), 2000)) return;
+    if (!nx_send_all_timeout(fd, ok, strlen(ok), 2000)) {
+        close(fd);
+        return;
+    }
 
     g_sock = fd;
+    NxCand cand = {.fd = -1};
     for (;;) {
-        // Mirror switch/lan.c: preempt an idle/zombie TCP session when a new client connects.
+        // Mirror switch/lan.c: only preempt an idle session AFTER the candidate authenticates,
+        // while never blocking the active session during candidate pre-auth or interrupting active transfers.
+        if (file_active() && cand.fd >= 0) nx_cand_close(&cand);
         if (!file_active() && srv_fd >= 0) {
-            struct pollfd pfds[2] = {{fd, POLLIN, 0}, {srv_fd, POLLIN, 0}};
-            int r = poll(pfds, 2, 5000);
-            if (r < 0 && errno == EINTR) continue;
-            if (r <= 0) break;
-            if (!(pfds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) &&
-                (pfds[1].revents & POLLIN)) {
-                break;
+            int64_t deadline = nx_mono_ms() + 5000;
+            bool ready_fd = false;
+            while (!ready_fd) {
+                int64_t now = nx_mono_ms();
+                if (cand.fd >= 0 && now >= cand.deadline) nx_cand_close(&cand);
+                int64_t left = deadline - now;
+                if (left <= 0) break;
+                int slice = left > 500 ? 500 : (int)left;
+                if (cand.fd >= 0) {
+                    int64_t cleft = cand.deadline - now;
+                    if (cleft > 0 && cleft < slice) slice = (int)cleft;
+                }
+                struct pollfd pfds[2];
+                pfds[0] = (struct pollfd){fd, POLLIN, 0};
+                pfds[1] = (struct pollfd){cand.fd >= 0 ? cand.fd : srv_fd, POLLIN, 0};
+                int r = poll(pfds, 2, slice);
+                if (r < 0 && errno == EINTR) continue;
+                if (r < 0) break;
+                if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
+                    ready_fd = true;
+                    break;
+                }
+                if (cand.fd >= 0 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+                    int st = nx_cand_step(&cand);
+                    if (st < 0) {
+                        nx_cand_close(&cand);
+                    } else if (st == 1) {
+                        if (!nx_check_bearer_auth(cand.hdr, g_token, strlen(g_token))) {
+                            nx_send_http_nowait(cand.fd, "401 Unauthorized", "{\"error\":\"unauthorized\"}");
+                            nx_cand_close(&cand);
+                        } else if (!nx_check_request_line(cand.hdr, "POST /session")) {
+                            nx_send_http_nowait(cand.fd, "404 Not Found", "{\"error\":\"not found\"}");
+                            nx_cand_close(&cand);
+                        } else if (nx_send_all_timeout(cand.fd, ok, strlen(ok), 2000)) {
+                            close(fd);
+                            fd = cand.fd;
+                            g_sock = fd;
+                            cand.fd = -1;
+                            cand.pos = 0;
+                            deadline = nx_mono_ms() + 5000;
+                        } else {
+                            nx_cand_close(&cand);
+                        }
+                    }
+                } else if (cand.fd < 0 && (pfds[1].revents & POLLIN)) {
+                    int c = accept(srv_fd, NULL, NULL);
+                    if (c >= 0) {
+                        int one = 1;
+                        setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+                        cand.fd = c;
+                        cand.pos = 0;
+                        cand.deadline = nx_mono_ms() + 1500;
+                    }
+                }
             }
+            if (!ready_fd) break;
         }
         u32 flen = 0;
         if (!io_read_exact(&flen, 4)) break;
@@ -557,8 +617,10 @@ static void handle_client(int fd, int srv_fd) {
         }
         break;
     }
+    nx_cand_close(&cand);
     file_reset();
     g_sock = -1;
+    close(fd);
 }
 
 int main(int argc, char **argv) {
@@ -603,7 +665,6 @@ int main(int argc, char **argv) {
         int one = 1;
         setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
         handle_client(cli, srv);
-        close(cli);
     }
     close(srv);
     return 0;

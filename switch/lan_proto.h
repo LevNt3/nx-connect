@@ -13,6 +13,56 @@
 #include <strings.h>
 #include <sys/socket.h>
 #include <time.h>
+#include <unistd.h>
+
+typedef struct {
+    int fd;
+    char hdr[1024];
+    size_t pos;
+    int64_t deadline;
+} NxCand;
+
+static inline void nx_cand_close(NxCand *c) {
+    if (c->fd >= 0) {
+        close(c->fd);
+        c->fd = -1;
+    }
+    c->pos = 0;
+    c->deadline = 0;
+}
+
+// Read available non-blocking header bytes up to \r\n\r\n without blocking the active session.
+// Returns: 0 = need more bytes, 1 = complete headers in c->hdr, -1 = error/NUL/EOF/overflow.
+static inline int nx_cand_step(NxCand *c) {
+    while (c->pos + 1 < sizeof c->hdr) {
+        char ch = 0;
+        ssize_t n = recv(c->fd, &ch, 1, MSG_DONTWAIT);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+            return -1;
+        }
+        if (n == 0 || ch == '\0') return -1;
+        c->hdr[c->pos++] = ch;
+        c->hdr[c->pos] = '\0';
+        if (c->pos >= 4 && c->hdr[c->pos - 4] == '\r' && c->hdr[c->pos - 3] == '\n' &&
+            c->hdr[c->pos - 2] == '\r' && c->hdr[c->pos - 1] == '\n') {
+            return 1;
+        }
+    }
+    return -1;
+}
+
+static inline void nx_send_http_nowait(int fd, const char *status, const char *body) {
+    char resp[256];
+    int blen = body ? (int)strlen(body) : 0;
+    int n = snprintf(resp, sizeof resp,
+        "HTTP/1.1 %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+        status, blen, body ? body : "");
+    if (n > 0 && n < (int)sizeof resp) {
+        (void)send(fd, resp, (size_t)n, MSG_DONTWAIT);
+    }
+}
 
 static inline int64_t nx_mono_ms(void) {
     struct timespec ts;

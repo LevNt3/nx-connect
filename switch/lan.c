@@ -153,6 +153,7 @@ static bool load_lan_config(void) {
 
 static u32 current_ip(void);
 static void discovery_reply(int fd);
+static bool trusted_pair(u32 local, u32 peer);
 
 static void send_http(int fd, const char *status, const char *ctype, const char *body) {
     char resp[512];
@@ -165,81 +166,159 @@ static void send_http(int fd, const char *status, const char *ctype, const char 
     }
 }
 
-static void handle_client(int fd, int udp_fd, int srv_fd, u32 bind_ip) {
-    char hdr[1024];
-    if (!nx_recv_http_headers(fd, hdr, sizeof hdr, 2000, udp_fd, discovery_reply)) return;
-    if (!nx_check_bearer_auth(hdr, g_token, g_token_len)) {
-        send_http(fd, "401 Unauthorized", "application/json", "{\"error\":\"unauthorized\"}");
-        return;
+static void send_status_http(int fd) {
+    u8 st[24] = {0};
+    memcpy(st, "NXSTAT0100000000", 16);
+    fill_status_packet(st);
+    char body[256];
+    if (st[20] <= 100) {
+        snprintf(body, sizeof body,
+            "{\"connected\":true,\"transport\":\"lan\",\"os\":\"Atmosphère\","
+            "\"product_model_id\":%u,\"firmware\":\"%u.%u.%u\",\"battery_percent\":%u,"
+            "\"transfer_version\":%u,\"file_management\":%s,\"lan_support\":true}",
+            st[16], st[17], st[18], st[19], st[20], st[21], st[22] ? "true" : "false");
+    } else {
+        snprintf(body, sizeof body,
+            "{\"connected\":true,\"transport\":\"lan\",\"os\":\"Atmosphère\","
+            "\"product_model_id\":%u,\"firmware\":\"%u.%u.%u\",\"battery_percent\":null,"
+            "\"transfer_version\":%u,\"file_management\":%s,\"lan_support\":true}",
+            st[16], st[17], st[18], st[19], st[21], st[22] ? "true" : "false");
     }
+    send_http(fd, "200 OK", "application/json", body);
+}
 
-    if (nx_check_request_line(hdr, "GET /status")) {
-        u8 st[24] = {0};
-        memcpy(st, "NXSTAT0100000000", 16);
-        fill_status_packet(st);
-        char body[256];
-        if (st[20] <= 100) {
-            snprintf(body, sizeof body,
-                "{\"connected\":true,\"transport\":\"lan\",\"os\":\"Atmosphère\","
-                "\"product_model_id\":%u,\"firmware\":\"%u.%u.%u\",\"battery_percent\":%u,"
-                "\"transfer_version\":%u,\"file_management\":%s,\"lan_support\":true}",
-                st[16], st[17], st[18], st[19], st[20], st[21], st[22] ? "true" : "false");
-        } else {
-            snprintf(body, sizeof body,
-                "{\"connected\":true,\"transport\":\"lan\",\"os\":\"Atmosphère\","
-                "\"product_model_id\":%u,\"firmware\":\"%u.%u.%u\",\"battery_percent\":null,"
-                "\"transfer_version\":%u,\"file_management\":%s,\"lan_support\":true}",
-                st[16], st[17], st[18], st[19], st[21], st[22] ? "true" : "false");
-        }
-        send_http(fd, "200 OK", "application/json", body);
-        return;
-    }
-
-    if (!nx_check_request_line(hdr, "POST /session")) {
-        send_http(fd, "404 Not Found", "application/json", "{\"error\":\"not found\"}");
-        return;
-    }
-
-    static const char ok[] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
-    if (!nx_send_all_timeout(fd, ok, sizeof(ok) - 1, 2000)) return;
-
+static void configure_session_sock(int fd) {
     struct timeval tv = {.tv_sec = 20, .tv_usec = 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one);
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+}
+
+// Takes ownership of fd and closes it before returning.
+static void handle_client(int fd, int udp_fd, int srv_fd, u32 bind_ip) {
+    char hdr[1024];
+    if (!nx_recv_http_headers(fd, hdr, sizeof hdr, 2000, udp_fd, discovery_reply)) {
+        close(fd);
+        return;
+    }
+    if (!nx_check_bearer_auth(hdr, g_token, g_token_len)) {
+        send_http(fd, "401 Unauthorized", "application/json", "{\"error\":\"unauthorized\"}");
+        close(fd);
+        return;
+    }
+
+    if (nx_check_request_line(hdr, "GET /status")) {
+        send_status_http(fd);
+        close(fd);
+        return;
+    }
+
+    if (!nx_check_request_line(hdr, "POST /session")) {
+        send_http(fd, "404 Not Found", "application/json", "{\"error\":\"not found\"}");
+        close(fd);
+        return;
+    }
+
+    static const char ok[] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+    if (!nx_send_all_timeout(fd, ok, sizeof(ok) - 1, 2000)) {
+        close(fd);
+        return;
+    }
+    configure_session_sock(fd);
 
     bool locked = false;
+    NxCand cand = {.fd = -1};
     for (;;) {
         // Release io_lock between commands whenever no multi-step transfer is active so USB,
-        // UDP discovery, and new LAN clients are never stalled by an idle or half-open socket.
+        // UDP discovery, and authenticated new clients are never stalled by an idle socket.
         if (locked && !file_active() && !install_active()) {
             g_active_sock = -1;
             lan_unlock();
             locked = false;
         }
+        if (locked && cand.fd >= 0) nx_cand_close(&cand);
+
         int64_t deadline = nx_mono_ms() + (locked ? 20000 : 5000);
         bool ready_fd = false;
         while (!ready_fd) {
-            int64_t left = deadline - nx_mono_ms();
+            int64_t now = nx_mono_ms();
+            if (cand.fd >= 0 && now >= cand.deadline) nx_cand_close(&cand);
+            int64_t left = deadline - now;
             if (left <= 0) break;
             int slice = left > 500 ? 500 : (int)left;
+            if (cand.fd >= 0) {
+                int64_t cleft = cand.deadline - now;
+                if (cleft > 0 && cleft < slice) slice = (int)cleft;
+            }
+
             struct pollfd pfds[3];
             nfds_t nfds = 1;
             pfds[0] = (struct pollfd){fd, POLLIN, 0};
-            int udp_idx = -1, srv_idx = -1;
+            int udp_idx = -1, cand_idx = -1, srv_idx = -1;
             if (udp_fd >= 0) { udp_idx = (int)nfds; pfds[nfds++] = (struct pollfd){udp_fd, POLLIN, 0}; }
-            if (!locked && srv_fd >= 0) { srv_idx = (int)nfds; pfds[nfds++] = (struct pollfd){srv_fd, POLLIN, 0}; }
+            if (!locked) {
+                if (cand.fd >= 0) {
+                    cand_idx = (int)nfds;
+                    pfds[nfds++] = (struct pollfd){cand.fd, POLLIN, 0};
+                } else if (srv_fd >= 0) {
+                    srv_idx = (int)nfds;
+                    pfds[nfds++] = (struct pollfd){srv_fd, POLLIN, 0};
+                }
+            }
             int r = poll(pfds, nfds, slice);
             if (r < 0 && errno == EINTR) continue;
             if (r < 0) break;
             if (udp_idx >= 0 && (pfds[udp_idx].revents & POLLIN)) discovery_reply(udp_fd);
+            // Active session always has priority and is never stalled by pre-auth candidates.
             if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
                 ready_fd = true;
                 break;
             }
-            // Preempt an idle/zombie TCP socket immediately when a new client connects.
-            if (srv_idx >= 0 && (pfds[srv_idx].revents & POLLIN)) break;
+            if (cand_idx >= 0 && (pfds[cand_idx].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+                int st = nx_cand_step(&cand);
+                if (st < 0) {
+                    nx_cand_close(&cand);
+                } else if (st == 1) {
+                    if (!nx_check_bearer_auth(cand.hdr, g_token, g_token_len)) {
+                        nx_send_http_nowait(cand.fd, "401 Unauthorized", "{\"error\":\"unauthorized\"}");
+                        nx_cand_close(&cand);
+                    } else if (nx_check_request_line(cand.hdr, "GET /status")) {
+                        send_status_http(cand.fd);
+                        nx_cand_close(&cand);
+                    } else if (!nx_check_request_line(cand.hdr, "POST /session")) {
+                        nx_send_http_nowait(cand.fd, "404 Not Found", "{\"error\":\"not found\"}");
+                        nx_cand_close(&cand);
+                    } else if (nx_send_all_timeout(cand.fd, ok, sizeof(ok) - 1, 2000)) {
+                        // Only drop the old idle session AFTER the new client authenticated.
+                        close(fd);
+                        fd = cand.fd;
+                        cand.fd = -1;
+                        cand.pos = 0;
+                        configure_session_sock(fd);
+                        deadline = nx_mono_ms() + 5000;
+                    } else {
+                        nx_cand_close(&cand);
+                    }
+                }
+            } else if (srv_idx >= 0 && (pfds[srv_idx].revents & POLLIN)) {
+                struct sockaddr_in peer = {0};
+                socklen_t plen = sizeof peer;
+                int c = accept(srv_fd, (struct sockaddr *)&peer, &plen);
+                if (c >= 0) {
+                    int one = 1;
+                    setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+                    if (!trusted_pair(ntohl(current_ip()), ntohl(peer.sin_addr.s_addr))) {
+                        nx_send_http_nowait(c, "403 Forbidden", "{\"error\":\"forbidden\"}");
+                        close(c);
+                    } else {
+                        cand.fd = c;
+                        cand.pos = 0;
+                        cand.deadline = nx_mono_ms() + 1500;
+                    }
+                }
+            }
             if (current_ip() != bind_ip) break;
         }
         if (!ready_fd) break;
@@ -264,12 +343,14 @@ static void handle_client(int fd, int udp_fd, int srv_fd, u32 bind_ip) {
         }
         break;
     }
+    nx_cand_close(&cand);
     if (locked) {
         file_reset();
         install_reset();
         g_active_sock = -1;
         lan_unlock();
     }
+    close(fd);
 }
 
 static bool trusted_pair(u32 local, u32 peer) {
@@ -352,7 +433,7 @@ static void lan_worker(void *arg) {
         addr.sin_port = htons(g_lan_port);
         addr.sin_addr.s_addr = INADDR_ANY;
 
-        if (bind(srv, (struct sockaddr *)&addr, sizeof addr) < 0 || listen(srv, 2) < 0) {
+        if (bind(srv, (struct sockaddr *)&addr, sizeof addr) < 0 || listen(srv, 4) < 0) {
             close(srv);
             g_lan_listening = 0;
             svcSleepThread(3000000000ULL);
@@ -394,11 +475,12 @@ static void lan_worker(void *arg) {
             int one = 1;
             setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
             u32 peer_ip = ntohl(peer.sin_addr.s_addr);
-            if (trusted_pair(ntohl(current_ip()), peer_ip))
+            if (trusted_pair(ntohl(current_ip()), peer_ip)) {
                 handle_client(cli, udp, srv, ip);
-            else
+            } else {
                 send_http(cli, "403 Forbidden", "application/json", "{\"error\":\"forbidden\"}");
-            close(cli);
+                close(cli);
+            }
         }
         g_lan_listening = 0;
         close(udp);

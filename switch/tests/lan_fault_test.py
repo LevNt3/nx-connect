@@ -500,6 +500,169 @@ def run_suite(nx_bin: Path, server_bin: Path, allow_failures: bool = False):
 
         record("10. low --limit-rate 8K paced upload over LAN", test_low_rate_pacing)
 
+        # 11. Unauthenticated connect flood must NOT drop or stall an authenticated idle session
+        def test_unauth_flood_during_idle_session():
+            sd = tmp / "sd11"
+            sd.mkdir()
+            srv = E2EServer(server_bin, sd)
+            s1 = socket.create_connection(("127.0.0.1", srv.port), timeout=3.0)
+            stop_flood = threading.Event()
+            flood_stats = {"wrong_tok": 0, "slowloris": 0}
+
+            def flooder():
+                slow_socks = []
+                try:
+                    i = 0
+                    while not stop_flood.is_set() and i < 24:
+                        i += 1
+                        try:
+                            c = socket.create_connection(("127.0.0.1", srv.port), timeout=1.0)
+                            c.settimeout(0.5)
+                            if i % 4 == 0:
+                                # Unauthenticated silent slowloris candidate
+                                c.sendall(b"POST /session ")
+                                slow_socks.append(c)
+                                flood_stats["slowloris"] += 1
+                                time.sleep(0.05)
+                            else:
+                                # Wrong Bearer token attempt
+                                bad = (
+                                    f"POST /session HTTP/1.1\r\nHost: 127.0.0.1:{srv.port}\r\n"
+                                    f"Authorization: Bearer wrong-token-attempt-{i:04d}\r\nConnection: close\r\n\r\n"
+                                ).encode()
+                                c.sendall(bad)
+                                try:
+                                    c.recv(256)
+                                except OSError:
+                                    pass
+                                c.close()
+                                flood_stats["wrong_tok"] += 1
+                        except OSError:
+                            pass
+                        time.sleep(0.04)
+                finally:
+                    for sc in slow_socks:
+                        try:
+                            sc.close()
+                        except OSError:
+                            pass
+
+            try:
+                req = (
+                    f"POST /session HTTP/1.1\r\nHost: 127.0.0.1:{srv.port}\r\n"
+                    f"Authorization: Bearer {TOKEN}\r\nConnection: close\r\n\r\n"
+                ).encode()
+                s1.sendall(req)
+                s1.settimeout(3.0)
+                hdr = b""
+                while not hdr.endswith(b"\r\n\r\n"):
+                    b = s1.recv(1)
+                    assert b, "s1 handshake closed"
+                    hdr += b
+                assert b"200 OK" in hdr
+
+                ft = threading.Thread(target=flooder, daemon=True)
+                ft.start()
+                # Send 5 status frames on s1 while unauthenticated flood runs; none may drop or stall.
+                max_rtt = 0.0
+                for seq in range(5):
+                    time.sleep(0.18)
+                    probe = b"NXSTAT01" + seq.to_bytes(8, "little")
+                    t0 = time.monotonic()
+                    s1.sendall((16).to_bytes(4, "little") + probe)
+                    rlen_b = b""
+                    while len(rlen_b) < 4:
+                        chunk = s1.recv(4 - len(rlen_b))
+                        assert chunk, f"s1 dropped during unauth flood at seq={seq}"
+                        rlen_b += chunk
+                    rlen = int.from_bytes(rlen_b, "little")
+                    assert rlen == 24, f"unexpected rlen={rlen}"
+                    rep = b""
+                    while len(rep) < 24:
+                        chunk = s1.recv(24 - len(rep))
+                        assert chunk, f"s1 truncated during unauth flood at seq={seq}"
+                        rep += chunk
+                    assert rep[:16] == probe, "mismatched NXSTAT01 reply"
+                    max_rtt = max(max_rtt, time.monotonic() - t0)
+                stop_flood.set()
+                ft.join(timeout=3)
+                assert max_rtt < 0.5, f"s1 stalled by unauth flood (max_rtt={max_rtt:.2f}s)"
+
+                # Now a genuinely authenticated client preempts idle s1 cleanly.
+                r = run_nx(nx_bin, srv.port, ["status"], timeout=6)
+                assert r.returncode == 0 and json.loads(r.stdout)["connected"] is True
+                return (
+                    f"s1 survived {flood_stats['wrong_tok']} wrong-token + "
+                    f"{flood_stats['slowloris']} slowloris (max_rtt={max_rtt*1000:.1f}ms), "
+                    f"then authenticated client preempted"
+                )
+            finally:
+                stop_flood.set()
+                s1.close()
+                srv.close()
+
+        record("11. unauth flood during idle session never drops or stalls s1", test_unauth_flood_during_idle_session)
+
+        # 12. Incoming unauth + auth connects during an active upload must NEVER interrupt it
+        def test_flood_during_active_upload():
+            sd = tmp / "sd12"
+            (sd / "switch").mkdir(parents=True)
+            srv = E2EServer(server_bin, sd)
+            stop_flood = threading.Event()
+            attempts = {"unauth": 0, "auth": 0}
+
+            def flood_upload():
+                i = 0
+                while not stop_flood.is_set() and i < 20:
+                    i += 1
+                    try:
+                        c = socket.create_connection(("127.0.0.1", srv.port), timeout=0.3)
+                        c.settimeout(0.2)
+                        tok = TOKEN if (i % 3 == 0) else f"bad-token-upload-{i:04d}"
+                        req = (
+                            f"POST /session HTTP/1.1\r\nHost: 127.0.0.1:{srv.port}\r\n"
+                            f"Authorization: Bearer {tok}\r\nConnection: close\r\n\r\n"
+                        ).encode()
+                        c.sendall(req)
+                        if i % 3 == 0:
+                            attempts["auth"] += 1
+                        else:
+                            attempts["unauth"] += 1
+                        try:
+                            c.recv(128)
+                        except OSError:
+                            pass
+                        c.close()
+                    except OSError:
+                        pass
+                    time.sleep(0.08)
+
+            try:
+                src = tmp / "upload160k.bin"
+                data = os.urandom(160 * 1024)
+                src.write_bytes(data)
+                want = sha256_bytes(data)
+
+                ft = threading.Thread(target=flood_upload, daemon=True)
+                ft.start()
+                r = run_nx(nx_bin, srv.port, ["push", "--limit-rate", "64K", str(src), "/switch/upload160k.bin"], timeout=20)
+                stop_flood.set()
+                ft.join(timeout=3)
+                assert r.returncode == 0, f"active upload interrupted ({r.returncode}): {r.stderr}"
+                assert json.loads(r.stdout)["sha256"] == want
+                assert (sd / "switch" / "upload160k.bin").read_bytes() == data
+                assert not list(sd.glob("nx-connect-*.part")), "leftover .part after upload"
+
+                # Follow-up hash confirms server stayed clean after upload + flood.
+                r2 = run_nx(nx_bin, srv.port, ["hash", "/switch/upload160k.bin"], timeout=10)
+                assert r2.returncode == 0 and json.loads(r2.stdout)["sha256"] == want
+                return f"160 KiB upload intact across {attempts['unauth']} unauth + {attempts['auth']} auth connects"
+            finally:
+                stop_flood.set()
+                srv.close()
+
+        record("12. unauth + auth connects during active upload never interrupt transfer", test_flood_during_active_upload)
+
     passed = sum(1 for _, ok, _ in results if ok)
     failed = len(results) - passed
     print(f"\nLAN fault suite: {passed}/{len(results)} passed, {failed} failed")

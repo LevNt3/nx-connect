@@ -638,6 +638,30 @@ static void lan_proto_and_acl_tests(void) {
     CHECK(elapsed >= 100 && elapsed < 1000);
     close(sv[0]); close(sv[1]);
 
+    // Non-blocking NxCand reader: partial headers return 0 without blocking, completes on \r\n\r\n, preserves tail, rejects NUL.
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    NxCand cand = {.fd = sv[1], .pos = 0, .deadline = nx_mono_ms() + 1000};
+    CHECK(nx_cand_step(&cand) == 0); // No bytes yet -> non-blocking EAGAIN.
+    CHECK(send(sv[0], "POST /session HTTP/1.1\r\n", 24, 0) == 24);
+    CHECK(nx_cand_step(&cand) == 0); // Partial headers -> still non-blocking.
+    const char *rest = "Authorization: Bearer 0123456789abcdef0123456789abcdef\r\n\r\nNEXT";
+    CHECK(send(sv[0], rest, strlen(rest), 0) == (ssize_t)strlen(rest));
+    CHECK(nx_cand_step(&cand) == 1);
+    CHECK(nx_check_request_line(cand.hdr, "POST /session"));
+    CHECK(nx_check_bearer_auth(cand.hdr, tok, 32));
+    char next4[4] = {0};
+    CHECK(recv(sv[1], next4, 4, 0) == 4 && !memcmp(next4, "NEXT", 4));
+    nx_cand_close(&cand);
+    close(sv[0]);
+
+    // NxCand rejects embedded NUL immediately.
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    cand = (NxCand){.fd = sv[1], .pos = 0, .deadline = nx_mono_ms() + 1000};
+    CHECK(send(sv[0], "POST \0/session\r\n\r\n", 18, 0) == 18);
+    CHECK(nx_cand_step(&cand) == -1);
+    nx_cand_close(&cand);
+    close(sv[0]);
+
     // LAN ACL: /config/nx-connect/lan.ini accessible over USB (lan-setup), blocked over LAN.
     CHECK(control(MKDIR, 0, "/config", 7) == 0);
     CHECK(control(MKDIR, 0, "/config/nx-connect", 18) == 0);
