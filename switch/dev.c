@@ -1,6 +1,7 @@
 #include "dev.h"
 #include "files.h"
 #include "screen.h"
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -37,6 +38,166 @@ void dev_runtime_info(u64 *title_id, u8 *flags) {
     }
     if (R_SUCCEEDED(pmdmntGetProcessId(&pid, 0x0100000000001000ULL))) *flags |= 1;
     pmdmntExit();
+}
+
+// Atmosphere pm:dmnt cmd 65000 (AtmosphereGetProcessInfo) returns OverrideStatus (bit 0 = HBL).
+static bool ams_get_hbl_flag(u64 pid, bool *is_hbl) {
+    Handle proc_h = INVALID_HANDLE;
+    struct {
+        NcmProgramLocation loc;
+        u64 keys_held;
+        u64 flags;
+    } out;
+    memset(&out, 0, sizeof out);
+    Result rc = serviceDispatchInOut(pmdmntGetServiceSession(), 65000, pid, out,
+        .out_handle_attrs = { SfOutHandleAttr_HipcCopy },
+        .out_handles = &proc_h,
+    );
+    if (R_FAILED(rc)) return false;
+    if (proc_h != INVALID_HANDLE) svcCloseHandle(proc_h);
+    *is_hbl = (out.flags & 1) != 0;
+    return true;
+}
+
+static bool any_system_dialog_running(void) {
+    static const u64 dialogs[] = {
+        0x0100000000001005ULL, // LibraryAppletError ("The software was closed because an error occurred", error codes)
+        0x0100000000000034ULL, // fatal
+        0x0100000000001015ULL, // maintenance
+        0x0100000000001007ULL, // playerSelect
+        0x0100000000001008ULL, // swkbd
+        0x0100000000001003ULL, // controller
+    };
+    u64 pid = 0;
+    for (size_t i = 0; i < sizeof dialogs / sizeof *dialogs; ++i) {
+        if (R_SUCCEEDED(pmdmntGetProcessId(&pid, dialogs[i]))) return true;
+    }
+    return false;
+}
+
+static u32 read_clock_hz(PcvModuleId mod) {
+    ClkrstSession s;
+    u32 hz = 0;
+    if (R_SUCCEEDED(clkrstOpenSession(&s, mod, 3))) {
+        if (R_FAILED(clkrstGetClockRate(&s, &hz))) hz = 0;
+        clkrstCloseSession(&s);
+    }
+    return hz;
+}
+
+static s32 read_temp_mc(TsDeviceCode code) {
+    TsSession s;
+    s32 mc = INT32_MIN;
+    if (R_SUCCEEDED(tsOpenSession(&s, code))) {
+        float c = 0.0f;
+        if (R_SUCCEEDED(tsSessionGetTemperature(&s, &c)) && c > -100.0f && c < 200.0f) {
+            mc = (s32)(c * 1000.0f + (c >= 0.0f ? 0.5f : -0.5f));
+        }
+        tsSessionClose(&s);
+    }
+    return mc;
+}
+
+void dev_ext_status(DevExtStatus *out) {
+    memset(out, 0, sizeof *out);
+    out->title_id = UINT64_MAX;
+    out->charger_type = 255;
+    out->soc_temp_mc = INT32_MIN;
+    out->pcb_temp_mc = INT32_MIN;
+
+    if (R_SUCCEEDED(pmdmntInitialize())) {
+        u64 app_pid = 0;
+        bool app_running = false;
+        Result rc = pmdmntGetApplicationProcessId(&app_pid);
+        if (rc == 0x20f) {
+            out->title_id = 0;
+        } else if (R_SUCCEEDED(rc)) {
+            app_running = true;
+            u64 tid = 0;
+            if (R_SUCCEEDED(pmdmntGetProgramId(&tid, app_pid))) out->title_id = tid;
+            bool hbl = false;
+            if (ams_get_hbl_flag(app_pid, &hbl)) {
+                out->flags |= 2;
+                if (hbl) out->flags |= 4;
+            }
+        }
+        u64 qpid = 0;
+        bool home_ok = R_SUCCEEDED(pmdmntGetProcessId(&qpid, 0x0100000000001000ULL));
+        if (home_ok) out->flags |= 1;
+
+        if (any_system_dialog_running()) {
+            out->foreground = 3; // system_message
+        } else if (app_running) {
+            out->foreground = 2; // game
+        } else if (home_ok) {
+            out->foreground = 1; // home
+        } else {
+            out->foreground = 0; // unknown
+        }
+        pmdmntExit();
+    }
+
+    if (R_SUCCEEDED(psmInitialize())) {
+        PsmChargerType ct = PsmChargerType_Unconnected;
+        if (R_SUCCEEDED(psmGetChargerType(&ct)) && (u32)ct <= 3) {
+            out->charger_type = (u8)ct;
+        }
+        psmExit();
+    }
+
+    if (R_SUCCEEDED(clkrstInitialize())) {
+        out->cpu_hz = read_clock_hz(PcvModuleId_CpuBus);
+        out->gpu_hz = read_clock_hz(PcvModuleId_GPU);
+        out->mem_hz = read_clock_hz(PcvModuleId_EMC);
+        clkrstExit();
+    }
+
+    if (R_SUCCEEDED(tsInitialize())) {
+        out->soc_temp_mc = read_temp_mc(TsDeviceCode_LocationExternal);
+        out->pcb_temp_mc = read_temp_mc(TsDeviceCode_LocationInternal);
+        tsExit();
+    }
+}
+
+static Result close_application(u64 expected_tid, u8 *p, u32 *out) {
+    if (!expected_tid) return BAD_IMAGE;
+    TRY(pmdmntInitialize());
+    u64 pid = 0, cur_tid = 0;
+    Result rc = pmdmntGetApplicationProcessId(&pid);
+    if (rc == 0x20f) {
+        pmdmntExit();
+        return NO_APP;
+    }
+    if (R_SUCCEEDED(rc)) rc = pmdmntGetProgramId(&cur_tid, pid);
+    pmdmntExit();
+    if (R_FAILED(rc)) return rc;
+    if (cur_tid != expected_tid) {
+        memcpy(p + 24, &cur_tid, 8);
+        *out = 8;
+        return WRONG_TITLE;
+    }
+    TRY(pmshellInitialize());
+    rc = pmshellTerminateProcess(pid);
+    pmshellExit();
+    if (R_FAILED(rc)) return rc;
+
+    u8 exited = 0;
+    if (R_SUCCEEDED(pmdmntInitialize())) {
+        for (int i = 0; i < 25; ++i) {
+            u64 check_pid = 0;
+            Result crc = pmdmntGetApplicationProcessId(&check_pid);
+            if (crc == 0x20f || (R_SUCCEEDED(crc) && check_pid != pid)) {
+                exited = 1;
+                break;
+            }
+            svcSleepThread(200000000);
+        }
+        pmdmntExit();
+    }
+    memcpy(p + 24, &pid, 8);
+    p[32] = exited;
+    *out = 9;
+    return 0;
 }
 
 static u8 boot_presses;
@@ -371,6 +532,8 @@ Result dev_request(FsFileSystem *sd, u8 *p, u32 len, u32 *out) {
     if (op == INPUT) return pad_input(p + 32, len);
     if (op == REBOOT) {
         if (len != 0 && len != 3 && len != 4) return BAD_IMAGE;
+    } else if (op == APP_CLOSE) {
+        if (len != 8) return BAD_IMAGE;
     } else if (len != (op == INSTALL ? 64 : 0)) {
         return BAD_IMAGE;
     }
@@ -398,11 +561,17 @@ Result dev_request(FsFileSystem *sd, u8 *p, u32 len, u32 *out) {
     Result rc = setsysGetProductModel(&model);
     setsysExit();
     if (R_FAILED(rc) || model != SetSysProductModel_Iowa) return WRONG_BOOT;
-    TRY(idle());
+    if (op == APP_CLOSE) {
+        u64 expected_tid = 0;
+        memcpy(&expected_tid, p + 32, 8);
+        return close_application(expected_tid, p, out);
+    }
+    bool force_reboot = (op == REBOOT && len == 4 && (p[35] & ~3u) == 0 && (p[35] & 2u) != 0);
+    if (!force_reboot) TRY(idle());
     if (op == UNLOCK) return tap_four();
     if (R_FAILED(has_hekate_ini(sd))) return WRONG_BOOT;
     if (op == INSTALL) return install(sd, p + 32);
-    u8 reason = 1, idx = 1, list = 0;
+    u8 reason = 1, idx = 1, list = 0, rflags = 0;
     if (len >= 3) {
         reason = p[32];
         idx = p[33];
@@ -411,8 +580,12 @@ Result dev_request(FsFileSystem *sd, u8 *p, u32 len, u32 *out) {
                   ((reason == 2 || reason == 3) && idx == 0 && list == 0);
         if (!ok) return BAD_IMAGE;
     }
-    if (len != 4) return reboot(reason, idx, list);
-    if (reason != 1 || p[35] != 1) return BAD_IMAGE;
+    if (len == 4) {
+        rflags = p[35];
+        if ((rflags & ~3u) != 0) return BAD_IMAGE;
+        if ((rflags & 1u) && reason != 1) return BAD_IMAGE;
+    }
+    if (!(rflags & 1u)) return reboot(reason, idx, list);
     TRY(arm_unlock(sd));
     rc = reboot(reason, idx, list);
     if (R_FAILED(rc)) fsFsDeleteFile(sd, unlock_path);

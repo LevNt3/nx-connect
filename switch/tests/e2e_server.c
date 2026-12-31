@@ -118,8 +118,11 @@ void sha256ContextGetHash(Sha256Context *c, void *out) {
 // --- Server configuration & fault injection state ---
 static char g_root[512];
 static char g_token[128] = "e2e-test-token-1234";
-static u8 g_cap = 11;
+static u8 g_cap = 12;
 static u64 g_title_id = 0;
+static u8 g_fg_override = 255;
+static u8 g_hbl = 0;
+static int g_unreadable_sensors = 0;
 static int g_home_ready_after = 0;
 static int g_drop_status_once = 0;
 static int g_status_calls = 0;
@@ -342,8 +345,67 @@ void dev_runtime_info(u64 *title_id, u8 *flags) {
     *title_id = g_title_id;
     *flags = g_status_calls >= g_home_ready_after ? 1 : 0;
 }
+void dev_ext_status(DevExtStatus *out) {
+    memset(out, 0, sizeof *out);
+    out->title_id = g_title_id;
+    bool home_ok = g_status_calls >= g_home_ready_after;
+    out->flags = home_ok ? 1 : 0;
+    if (g_title_id != 0) {
+        out->flags |= 2;
+        if (g_hbl) out->flags |= 4;
+    }
+    if (g_fg_override != 255) {
+        out->foreground = g_fg_override;
+    } else if (g_title_id != 0) {
+        out->foreground = 2;
+    } else if (home_ok) {
+        out->foreground = 1;
+    } else {
+        out->foreground = 0;
+    }
+    if (g_unreadable_sensors) {
+        out->charger_type = 255;
+        out->cpu_hz = 0;
+        out->gpu_hz = 0;
+        out->mem_hz = 0;
+        out->soc_temp_mc = (-2147483647 - 1);
+        out->pcb_temp_mc = (-2147483647 - 1);
+    } else {
+        out->charger_type = 2; // usb
+        out->cpu_hz = 1785000000u;
+        out->gpu_hz = 614400000u;
+        out->mem_hz = 1600000000u;
+        out->soc_temp_mc = 43200;
+        out->pcb_temp_mc = 36500;
+    }
+}
 Result dev_request(FsFileSystem *sd, u8 *p, u32 len, u32 *out) {
-    (void)sd;(void)p;(void)len;(void)out; return IO_FAILED;
+    (void)sd;
+    u8 op = p[28];
+    if (op == APP_CLOSE) {
+        if (len != 8) return BAD_IMAGE;
+        u64 want = 0;
+        memcpy(&want, p + 32, 8);
+        if (!want) return BAD_IMAGE;
+        if (g_title_id == 0) return NO_APP;
+        if (g_title_id != want) {
+            memcpy(p + 24, &g_title_id, 8);
+            *out = 8;
+            return WRONG_TITLE;
+        }
+        u64 pid = 1234;
+        g_title_id = 0;
+        memcpy(p + 24, &pid, 8);
+        p[32] = 1;
+        *out = 9;
+        return 0;
+    }
+    if (op == REBOOT) {
+        bool force = (len == 4 && (p[35] & ~3u) == 0 && (p[35] & 2u) != 0);
+        if (!force && g_title_id != 0) return BUSY;
+        return IO_FAILED; // Stop mock before actual reboot loop
+    }
+    return IO_FAILED;
 }
 void send_screen(void) {}
 Result install_request(u8 *p, u32 len, u32 *out) { (void)p;(void)len;(void)out; return IO_FAILED; }
@@ -469,7 +531,7 @@ static void handle_client(int fd) {
         }
         if (flen >= 32 && !memcmp(io_buf[0], "NXFILE03", 8)) {
             u8 op = io_buf[0][28];
-            if (g_cap < 11 && op >= 27) {
+            if ((g_cap < 11 && op >= 27) || (g_cap < 12 && op >= 30)) {
                 u32 inv = 0xff000001u, zero = 0, rlen = 24;
                 memcpy(io_buf[0] + 16, &inv, 4);
                 memcpy(io_buf[0] + 20, &zero, 4);
@@ -503,6 +565,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--token") && i + 1 < argc) snprintf(g_token, sizeof g_token, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--cap") && i + 1 < argc) g_cap = (u8)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--title-id") && i + 1 < argc) g_title_id = strtoull(argv[++i], NULL, 16);
+        else if (!strcmp(argv[i], "--foreground") && i + 1 < argc) g_fg_override = (u8)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--hbl")) g_hbl = 1;
+        else if (!strcmp(argv[i], "--unreadable-sensors")) g_unreadable_sensors = 1;
         else if (!strcmp(argv[i], "--home-ready-after") && i + 1 < argc) g_home_ready_after = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--drop-status-at") && i + 1 < argc) g_drop_status_once = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--hide-non-ascii")) g_hide_non_ascii = 1;

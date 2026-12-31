@@ -18,7 +18,7 @@
   "is_64_bit": true,
   "address_space_type": 1,
   "filesystem_access": {"permissions": "0xffffffffffffffff"},
-  "service_access": ["set:sys", "time:u", "psm", "usb:ds", "fsp-srv", "caps:sc", "hid:dbg", "pm:dmnt", "i2c", "spsm", "ncm", "ns:am2", "es", "bsd:u", "nifm:u"],
+  "service_access": ["set:sys", "time:u", "psm", "usb:ds", "fsp-srv", "caps:sc", "hid:dbg", "pm:dmnt", "pm:shell", "clkrst", "ts", "i2c", "spsm", "ncm", "ns:am2", "es", "bsd:u", "nifm:u"],
   "service_host": [],
   "kernel_capabilities": [
     {"type": "kernel_flags", "value": {

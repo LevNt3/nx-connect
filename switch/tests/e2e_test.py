@@ -467,6 +467,56 @@ def run_all(nx_bin: Path, server_bin: Path):
                 mcp.wait(timeout=5)
         ok("real MCP stdio server (device_status, file_hash, NX_ALLOW_DIR refusal, file_replace_set)")
 
+        # 17. Protocol 12 extended status: clocks, temps, charging, foreground, running_hbl, unreadable sensors, and cap=11 compat
+        sd8 = work / "sd8"
+        sd8.mkdir()
+        with run_server(server_bin, sd8, ["--title-id", "0100CD801CE5E000", "--hbl"]) as srv:
+            r = cli(nx_bin, srv.port, ["status"], base_env)
+            assert r.returncode == 0, r.stderr
+            st = json.loads(r.stdout)
+            assert st["extended_status"] is True and st["app_control"] is True
+            assert st["running_title_id"] == "0100cd801ce5e000" and st["running_hbl"] is True
+            assert st["foreground"] == "game" and st["charging"] is True and st["charger_type"] == "usb"
+            assert st["cpu_mhz"] == 1785.0 and st["gpu_mhz"] == 614.4 and st["mem_mhz"] == 1600.0
+            assert st["soc_temp_c"] == 43.2 and st["pcb_temp_c"] == 36.5
+        with run_server(server_bin, sd8, ["--foreground", "3", "--unreadable-sensors"]) as srv:
+            r = cli(nx_bin, srv.port, ["status"], base_env)
+            assert r.returncode == 0, r.stderr
+            st = json.loads(r.stdout)
+            assert st["foreground"] == "system_message" and st["home_ready"] is True
+            for k in ("cpu_mhz", "gpu_mhz", "mem_mhz", "soc_temp_c", "pcb_temp_c", "charging", "charger_type"):
+                assert k not in st, f"expected {k} omitted when unreadable: {st}"
+        with run_server(server_bin, sd8, ["--cap", "11"]) as srv:
+            r = cli(nx_bin, srv.port, ["status"], base_env)
+            assert r.returncode == 0, r.stderr
+            st = json.loads(r.stdout)
+            assert st["sys_info"] is True and st["extended_status"] is False and st["app_control"] is False
+            assert "cpu_mhz" not in st and "foreground" not in st
+        ok("protocol 12 extended status (clocks, temps, charging, foreground, running_hbl, unreadable sensors, cap=11 compat)")
+
+        # 18. close --yes --title refusals (missing --yes, no game, wrong title, cap=11) and matching close
+        with run_server(server_bin, sd8) as srv:
+            r_no_yes = cli(nx_bin, srv.port, ["close", "--title", "0100CD801CE5E000"], base_env)
+            assert r_no_yes.returncode == 5 and "--yes" in r_no_yes.stderr
+            r_no_app = cli(nx_bin, srv.port, ["close", "--yes", "--title", "0100CD801CE5E000"], base_env)
+            assert r_no_app.returncode == 5 and "no application is running" in r_no_app.stderr
+        with run_server(server_bin, sd8, ["--title-id", "0100AAAA11110000"]) as srv:
+            r_wrong = cli(nx_bin, srv.port, ["close", "--yes", "--title", "0100CD801CE5E000"], base_env)
+            assert r_wrong.returncode == 5 and "0100aaaa11110000" in r_wrong.stderr
+            # Matching title closes cleanly and transitions status back to running_title_id=none, foreground=home
+            r_ok = cli(nx_bin, srv.port, ["close", "--yes", "--title", "0100AAAA11110000"], base_env)
+            assert r_ok.returncode == 0, r_ok.stderr
+            closed = json.loads(r_ok.stdout)
+            assert closed["closed"] is True and closed["exited"] is True and closed["title_id"] == "0100aaaa11110000"
+            st_after = json.loads(cli(nx_bin, srv.port, ["status"], base_env).stdout)
+            assert st_after["running_title_id"] == "none" and st_after["foreground"] == "home"
+        with run_server(server_bin, sd8, ["--cap", "11", "--title-id", "0100CD801CE5E000"]) as srv:
+            r_old_close = cli(nx_bin, srv.port, ["close", "--yes", "--title", "0100CD801CE5E000"], base_env)
+            assert r_old_close.returncode == 5
+            r_old_force = cli(nx_bin, srv.port, ["reboot", "--yes", "--force"], base_env)
+            assert r_old_force.returncode == 5
+        ok("close --yes --title refusals, match termination, and cap=11 close/force-reboot refusal")
+
         print(f"\nALL {passed} END-TO-END SUITES PASSED")
     finally:
         shutil.rmtree(work, ignore_errors=True)

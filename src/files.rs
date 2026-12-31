@@ -20,6 +20,7 @@ const REPLACE: u8 = 26;
 const HASH: u8 = 27;
 const SYS_INFO: u8 = 28;
 const REPLACE_SET: u8 = 29;
+const EXT_STATUS: u8 = 31;
 pub(crate) const DEFAULT_HASH_TIMEOUT: Duration = Duration::from_secs(120);
 const PACED_SUBCHUNK: usize = 16 * 1024; // Exact multiple of USB 2/3 max packet size (512/1024).
 
@@ -214,6 +215,17 @@ fn parse_reply<'a>(req: &[u8], reply: &'a [u8]) -> HostResult<&'a [u8]> {
         0xff00000e => return Err("Switch application record registration (NS) failed".into()),
         0xff00000f => {
             return Err("the Switch did not finish a screenshot, so its graphics may have frozen. Other commands still work. If the screen stays frozen, hold POWER for 12 seconds".into());
+        }
+        0xff000010 => return Err(NxError::refused("no application is running")),
+        0xff000011 => {
+            let body_len = u32::from_le_bytes(reply[20..24].try_into()?) as usize;
+            if body_len == 8 && reply.len() >= 32 {
+                let tid = u64::from_le_bytes(reply[24..32].try_into()?);
+                return Err(NxError::refused(format!(
+                    "running title is {tid:016x}, refusing to close"
+                )));
+            }
+            return Err(NxError::refused("a different title is running, refusing to close"));
         }
         0x202 => return Err(NxError::not_found("SD path not found")),
         0x402 => return Err(NxError::refused("SD destination already exists")),
@@ -607,6 +619,97 @@ pub(crate) fn decode_sys_info(body: &[u8]) -> HostResult<Value> {
         obj["running_title_id"] = json!("none");
     } else if tid != u64::MAX {
         obj["running_title_id"] = json!(format!("{tid:016x}"));
+    }
+    Ok(obj)
+}
+
+pub(crate) fn query_ext_status(usb: &Usb) -> HostResult<Option<Value>> {
+    let id = (SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64).to_le_bytes();
+    let mut packet = Vec::with_capacity(64);
+    build_control(&mut packet, &id, 0, EXT_STATUS, &[]);
+    let mut reply = [0; CONTROL_SIZE];
+    let n = usb.exchange(&packet, &mut reply, TIMEOUT)?;
+    match parse_reply(&packet, &reply[..n]) {
+        Ok(body) => Ok(Some(decode_ext_status(body)?)),
+        Err(e) if e.to_string().contains("startup unlock") => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn decode_ext_status(body: &[u8]) -> HostResult<Value> {
+    if body.len() != 48 {
+        return Err("invalid extended status reply".into());
+    }
+    let free = u64::from_le_bytes(body[0..8].try_into()?);
+    let total = u64::from_le_bytes(body[8..16].try_into()?);
+    let tid = u64::from_le_bytes(body[16..24].try_into()?);
+    let flags = body[24];
+    let fg = match body[25] {
+        1 => "home",
+        2 => "game",
+        3 => "system_message",
+        _ => "unknown",
+    };
+    let charger = body[26];
+    let cpu_hz = u32::from_le_bytes(body[28..32].try_into()?);
+    let gpu_hz = u32::from_le_bytes(body[32..36].try_into()?);
+    let mem_hz = u32::from_le_bytes(body[36..40].try_into()?);
+    let soc_mc = i32::from_le_bytes(body[40..44].try_into()?);
+    let pcb_mc = i32::from_le_bytes(body[44..48].try_into()?);
+
+    let mut obj = json!({
+        "home_ready": (flags & 1) != 0,
+        "foreground": fg,
+    });
+    if free != u64::MAX {
+        obj["sd_free_bytes"] = json!(free);
+    }
+    if total != u64::MAX {
+        obj["sd_total_bytes"] = json!(total);
+    }
+    if tid == 0 {
+        obj["running_title_id"] = json!("none");
+    } else if tid != u64::MAX {
+        obj["running_title_id"] = json!(format!("{tid:016x}"));
+    }
+    if (flags & 2) != 0 {
+        obj["running_hbl"] = json!((flags & 4) != 0);
+    }
+    match charger {
+        0 => {
+            obj["charging"] = json!(false);
+            obj["charger_type"] = json!("none");
+        }
+        1 => {
+            obj["charging"] = json!(true);
+            obj["charger_type"] = json!("official");
+        }
+        2 => {
+            obj["charging"] = json!(true);
+            obj["charger_type"] = json!("usb");
+        }
+        3 => {
+            obj["charging"] = json!(false);
+            obj["charger_type"] = json!("unsupported");
+        }
+        _ => {}
+    }
+    let mhz = |hz: u32| (f64::from(hz) / 100_000.0).round() / 10.0;
+    if cpu_hz > 0 {
+        obj["cpu_mhz"] = json!(mhz(cpu_hz));
+    }
+    if gpu_hz > 0 {
+        obj["gpu_mhz"] = json!(mhz(gpu_hz));
+    }
+    if mem_hz > 0 {
+        obj["mem_mhz"] = json!(mhz(mem_hz));
+    }
+    let temp_c = |mc: i32| (f64::from(mc) / 100.0).round() / 10.0;
+    if soc_mc != i32::MIN {
+        obj["soc_temp_c"] = json!(temp_c(soc_mc));
+    }
+    if pcb_mc != i32::MIN {
+        obj["pcb_temp_c"] = json!(temp_c(pcb_mc));
     }
     Ok(obj)
 }
@@ -2448,5 +2551,82 @@ mod tests {
         assert_eq!(crate::classify_error(&*err), crate::ExitKind::Usage);
         assert!(err.to_string().contains("control packet limit"));
         assert_eq!(backend.calls, 0);
+    }
+
+    #[test]
+    fn decodes_ext_status_and_close_refusal_errors() {
+        // 1. Full 48-byte extended status reply.
+        let mut body = [0u8; 48];
+        body[0..8].copy_from_slice(&123_456u64.to_le_bytes());
+        body[8..16].copy_from_slice(&999_999u64.to_le_bytes());
+        body[16..24].copy_from_slice(&0x0100cd801ce5e000u64.to_le_bytes());
+        body[24] = 1 | 2 | 4; // home_ready + running_hbl_known + running_hbl
+        body[25] = 2;         // game
+        body[26] = 2;         // usb charger
+        body[28..32].copy_from_slice(&1_785_000_000u32.to_le_bytes());
+        body[32..36].copy_from_slice(&614_400_000u32.to_le_bytes());
+        body[36..40].copy_from_slice(&1_600_000_000u32.to_le_bytes());
+        body[40..44].copy_from_slice(&42_540i32.to_le_bytes());
+        body[44..48].copy_from_slice(&36_120i32.to_le_bytes());
+        let st = decode_ext_status(&body).unwrap();
+        assert_eq!(st["sd_free_bytes"], 123_456);
+        assert_eq!(st["sd_total_bytes"], 999_999);
+        assert_eq!(st["running_title_id"], "0100cd801ce5e000");
+        assert_eq!(st["home_ready"], true);
+        assert_eq!(st["running_hbl"], true);
+        assert_eq!(st["foreground"], "game");
+        assert_eq!(st["charging"], true);
+        assert_eq!(st["charger_type"], "usb");
+        assert_eq!(st["cpu_mhz"], 1785.0);
+        assert_eq!(st["gpu_mhz"], 614.4);
+        assert_eq!(st["mem_mhz"], 1600.0);
+        assert_eq!(st["soc_temp_c"], 42.5);
+        assert_eq!(st["pcb_temp_c"], 36.1);
+
+        // 2. Unreadable sensors omit fields cleanly and report foreground="unknown" without error.
+        let mut unavail = [0u8; 48];
+        unavail[0..8].copy_from_slice(&u64::MAX.to_le_bytes());
+        unavail[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+        unavail[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+        unavail[24] = 0;
+        unavail[25] = 0;   // unknown
+        unavail[26] = 255; // unreadable charger
+        unavail[40..44].copy_from_slice(&i32::MIN.to_le_bytes());
+        unavail[44..48].copy_from_slice(&i32::MIN.to_le_bytes());
+        let st2 = decode_ext_status(&unavail).unwrap();
+        assert_eq!(st2["home_ready"], false);
+        assert_eq!(st2["foreground"], "unknown");
+        for k in ["sd_free_bytes", "sd_total_bytes", "running_title_id", "running_hbl",
+                  "charging", "charger_type", "cpu_mhz", "gpu_mhz", "mem_mhz", "soc_temp_c", "pcb_temp_c"] {
+            assert!(st2.get(k).is_none(), "expected unreadable {k} to be omitted");
+        }
+
+        // 3. system_message + none charger + bad length rejected.
+        unavail[25] = 3;
+        unavail[26] = 0;
+        let st3 = decode_ext_status(&unavail).unwrap();
+        assert_eq!(st3["foreground"], "system_message");
+        assert_eq!(st3["charging"], false);
+        assert_eq!(st3["charger_type"], "none");
+        assert!(decode_ext_status(&unavail[..47]).is_err());
+
+        // 4. NO_APP (0xff000010) and WRONG_TITLE (0xff000011 + 8-byte running tid) classify as Refused (5).
+        let mut req = Vec::new();
+        build_control(&mut req, b"close123", 0, 30, &0x0100cd801ce5e000u64.to_le_bytes());
+        let mut rep_none = [0u8; 24];
+        rep_none[..16].copy_from_slice(&req[..16]);
+        rep_none[16..20].copy_from_slice(&0xff000010u32.to_le_bytes());
+        let err_none = parse_reply(&req, &rep_none).unwrap_err();
+        assert_eq!(crate::classify_error(&*err_none), crate::ExitKind::Refused);
+        assert!(err_none.to_string().contains("no application is running"));
+
+        let mut rep_wrong = [0u8; 32];
+        rep_wrong[..16].copy_from_slice(&req[..16]);
+        rep_wrong[16..20].copy_from_slice(&0xff000011u32.to_le_bytes());
+        rep_wrong[20..24].copy_from_slice(&8u32.to_le_bytes());
+        rep_wrong[24..32].copy_from_slice(&0x0100aaaa11110000u64.to_le_bytes());
+        let err_wrong = parse_reply(&req, &rep_wrong).unwrap_err();
+        assert_eq!(crate::classify_error(&*err_wrong), crate::ExitKind::Refused);
+        assert!(err_wrong.to_string().contains("0100aaaa11110000"));
     }
 }

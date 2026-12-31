@@ -109,7 +109,8 @@ For older versions, follow the [offline upgrade steps](../README.md#troubleshoot
 | `wait [--timeout SEC] [--settle SEC]` | — |
 | `update ../SD/atmosphere/contents/420000004e584301/exefs.nsp` | `device_update` |
 | `boot-entries` | `boot_entries` |
-| `reboot --yes [--no-unlock] [TARGET]` | `device_reboot` (`target`, `unlock` optional) |
+| `close --yes --title ID` | — (CLI only; explicit recovery) |
+| `reboot --yes [--no-unlock] [--force] [TARGET]` | `device_reboot` (`target`, `unlock` optional; never `--force`) |
 | `screenshot NEW.jpg` | `screenshot` returns a JPEG |
 | `unlock --yes [--wait [--timeout SEC]]` | `device_unlock` (`wait`, `timeout_secs` optional) |
 | `input STEP...` | `controller_input` |
@@ -126,7 +127,23 @@ For MCP set `NX_BUILD` to the trusted package path at server launch. Update, reb
 2. After successful verification, request reboot. Allow over 120 seconds for the MCP call. For an emuMMC reboot, the CLI and MCP request one local unlock unless you pass `--no-unlock` or `unlock: false`. On builds with `boot_unlock: true`, the Switch consumes a single-use SD request (expires after 120 seconds) once the HOME menu is running. It looks for two consecutive dark-theme lock screens for up to 30 seconds, checks for an active game and sends four A presses once if idle. The host checks the running build, reads the button count and checks HOME without sending more input. Older modules use host-side detection. A normal power-on without a pending request does not send input. While the unlock runs, screenshots and input are refused. If it ever hangs, USB keeps working, and after 45 seconds you can update or reboot as usual.
 3. For manual wakes or post-boot scripts, run `nx-connect wait --timeout 90` (waits until connected, `home_ready` is true when supported, and the link stays up for `--settle` seconds, default 2 s; exits `3` on timeout) and/or `unlock --yes --wait` (`--timeout SEC`, default 60 s). With `--wait`, `unlock` reconnects across transient USB drops before or after the button press, while never re-sending the button press itself if `UNLOCK` fails. Inspect a fresh screenshot before testing if `home_verified` is false. A console left on the lock screen soon falls asleep and shows a black screenshot. Run `input HOME`, then unlock right away.
 
-Starting with module protocol `11` (`"sys_info":true`), `status` also reports `sd_free_bytes`, `sd_total_bytes`, `running_title_id` (16-hex title ID or `"none"`), and `home_ready`.
+Starting with module protocol `11` (`"sys_info":true`), `status` also reports `sd_free_bytes`, `sd_total_bytes`, `running_title_id` (16-hex title ID or `"none"`), and `home_ready`. Starting with protocol `12` (`"extended_status":true`), `status` additionally reports read-only hardware and foreground fields whenever readable (any unreadable sensor is omitted without failing `status`):
+
+- `cpu_mhz`, `gpu_mhz`, `mem_mhz` — active clocks from `clkrst`
+- `soc_temp_c`, `pcb_temp_c` — SoC and PCB temperatures from `ts`
+- `charging` (`true`/`false`) and `charger_type` (`"none"`, `"usb"`, `"official"`, `"unsupported"`) from `psm`
+- `running_hbl` (`true`/`false`, present when an application is running and Atmosphère override info is readable)
+- `foreground` (`"home"`, `"game"`, `"system_message"`, or `"unknown"`) — process-based via `pm:dmnt`: reports `"system_message"` when a Horizon system dialog applet (`error` `0100000000001005`, `fatal`, `maintenance`, `playerSelect`, `swkbd`, or `controller`) is running, `"game"` when an application process is running, `"home"` when `qlaunch` is running with no app or dialog applet, and `"unknown"` otherwise. Note: `pm:dmnt` cannot see `qlaunch`-internal popups or lock screens without a `screenshot`, or distinguish a game suspended behind HOME from one in front.
+
+### Recovering a hung test app (`close` and `reboot --force`)
+
+> [!WARNING]
+> **Unsaved progress is lost immediately, and a save being written at that moment can be damaged.** Never run `close` or `reboot --force` automatically, as a retry, or as a fallback of another command.
+>
+> **Agent rule:** Only use `close --yes --title ID` or `reboot --yes --force` on the specific app you are testing — **never** on the user's own games.
+
+- `nx-connect close --yes --title <16-HEX-ID>` (requires `"app_control":true`): terminates the running application via `pm:shell` **only** if its running title ID exactly matches `--title ID`. If no game is running or a different title is running, it refuses with exit code `5` and reports which title is active. Wait up to 5 s for exit and reports `"exited": true|false`. Note: if a severe GPU/driver hang wedges `nvdrv`/`vi`, terminating the app process may not restore HOME.
+- `nx-connect reboot --yes --force [TARGET]` (requires `"app_control":true`): last-resort recovery when `close` fails. Without `--force`, `reboot --yes` keeps refusing while any application is running. Neither command is exposed in MCP.
 
 ### Scripting errors and exit codes
 

@@ -1,4 +1,4 @@
-use crate::{ExitKind, HostResult, classify_error, files::Transfer};
+use crate::{ExitKind, HostResult, NxError, classify_error, files::Transfer};
 use rmcp::schemars;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -18,6 +18,7 @@ const REBOOT: u8 = 15;
 const INSTALL: u8 = 16;
 const INPUT: u8 = 17;
 const BOOT_INPUT: u8 = 25;
+const APP_CLOSE: u8 = 30;
 
 fn open() -> HostResult<Transfer> {
     let tx = Transfer::open(true)?;
@@ -964,9 +965,54 @@ fn check_boot_unlock(tx: Transfer) -> HostResult<Value> {
     )
 }
 
-pub fn reboot(target: Option<&str>, auto_unlock: bool) -> HostResult<Value> {
+pub fn parse_title_id(spec: &str) -> HostResult<u64> {
+    let s = spec.trim();
+    if s.len() != 16 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(NxError::usage(
+            "title ID must be 16 hex characters (for example 0100CD801CE5E000)",
+        ));
+    }
+    let tid = u64::from_str_radix(s, 16)
+        .map_err(|_| NxError::usage("invalid 16-hex title ID"))?;
+    if tid == 0 {
+        return Err(NxError::usage("title ID cannot be zero"));
+    }
+    Ok(tid)
+}
+
+fn close_app_on(mut tx: Transfer, tid: u64) -> HostResult<Value> {
+    if tx.usb.status()?["app_control"] != true {
+        return Err(NxError::refused(
+            "update NX Connect on the Switch to a build with app close support first",
+        ));
+    }
+    let rep = tx.control(APP_CLOSE, 0, &tid.to_le_bytes())?;
+    if rep.len() != 9 {
+        return Err("invalid close reply".into());
+    }
+    let pid = u64::from_le_bytes(rep[0..8].try_into()?);
+    let exited = rep[8] != 0;
+    Ok(json!({
+        "closed": true,
+        "title_id": format!("{tid:016x}"),
+        "pid": pid,
+        "exited": exited
+    }))
+}
+
+pub fn close_app(title_id: &str) -> HostResult<Value> {
+    let tid = parse_title_id(title_id)?;
+    close_app_on(open()?, tid)
+}
+
+pub fn reboot(target: Option<&str>, auto_unlock: bool, force: bool) -> HostResult<Value> {
     let mut tx = open()?;
     let status = tx.usb.status()?;
+    if force && status["app_control"] != true {
+        return Err(NxError::refused(
+            "update NX Connect on the Switch to a build with --force reboot first",
+        ));
+    }
     let boot_select = status["boot_select"] == true;
     let cfg = discover_boot_config(&mut tx)?;
     let plan = resolve_reboot_target(&cfg, target)?;
@@ -980,8 +1026,9 @@ pub fn reboot(target: Option<&str>, auto_unlock: bool) -> HostResult<Value> {
     };
     let auto_unlock = auto_unlock && can_unlock(&cfg, &plan);
     let local = auto_unlock && status["unlock_request"] == true;
-    let payload = if local {
-        vec![plan.reason, plan.idx, plan.list, 1]
+    let rflags = u8::from(local) | (u8::from(force) << 1);
+    let payload = if rflags != 0 {
+        vec![plan.reason, plan.idx, plan.list, rflags]
     } else if boot_select {
         vec![plan.reason, plan.idx, plan.list]
     } else {
@@ -1338,5 +1385,47 @@ payload=bootloader/payloads/uefi.bin
         assert_eq!(res["unlocked"], true);
         assert_eq!(res["home_verified"], true);
         assert_eq!(io.reconnects, 2, "must reconnect on NoDevice only, not on startup unlock BUSY");
+    }
+
+    #[test]
+    fn close_app_refuses_older_modules_and_validates_title_id() {
+        assert_eq!(parse_title_id("0100CD801CE5E000").unwrap(), 0x0100cd801ce5e000);
+        assert_eq!(classify_error(&*parse_title_id("1234").unwrap_err()), ExitKind::Usage);
+        assert_eq!(classify_error(&*parse_title_id("0000000000000000").unwrap_err()), ExitKind::Usage);
+
+        // Against a cap=11 (v0.4.0) Switch, close_app_on refuses with Refused (5) without sending APP_CLOSE.
+        struct Cap11Bulk {
+            last_req: std::sync::Mutex<Vec<u8>>,
+            saw_close: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl crate::BulkIo for Cap11Bulk {
+            fn write_bulk(&self, buf: &[u8], _: Duration) -> Result<usize, rusb::Error> {
+                if buf.len() >= 32 && buf.starts_with(b"NXFILE03") && buf[28] == APP_CLOSE {
+                    self.saw_close.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                *self.last_req.lock().unwrap() = buf.to_vec();
+                Ok(buf.len())
+            }
+            fn read_bulk(&self, buf: &mut [u8], _: Duration) -> Result<usize, rusb::Error> {
+                let req = self.last_req.lock().unwrap().clone();
+                if req.len() == 16 && req.starts_with(b"NXSTAT01") {
+                    let mut rep = [0u8; 24];
+                    rep[..16].copy_from_slice(&req);
+                    rep[16..24].copy_from_slice(&[3, 23, 6, 0, 90, 2, 1, 11]);
+                    buf[..24].copy_from_slice(&rep);
+                    return Ok(24);
+                }
+                Err(rusb::Error::Timeout)
+            }
+        }
+        let saw = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let usb = crate::Usb::Direct(Box::new(Cap11Bulk {
+            last_req: std::sync::Mutex::new(Vec::new()),
+            saw_close: std::sync::Arc::clone(&saw),
+        }));
+        let tx = Transfer::from_usb(usb, true).unwrap();
+        let err = close_app_on(tx, 0x0100cd801ce5e000).unwrap_err();
+        assert_eq!(classify_error(&*err), ExitKind::Refused);
+        assert!(!saw.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

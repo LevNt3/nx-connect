@@ -112,8 +112,37 @@ bool io_write_all(const void *buf, size_t n) { (void)buf; (void)n; return false;
 Result lan_get_info(u8 out[8]) { (void)out; return IO_FAILED; }
 static u64 mock_title_id;
 static u8 mock_flags = 1;
+static u8 mock_fg = 1;
+static u8 mock_charger = 2;
+static u32 mock_cpu_hz = 1020000000u, mock_gpu_hz = 307200000u, mock_mem_hz = 1331200000u;
+static s32 mock_soc_mc = 41500, mock_pcb_mc = 35200;
+static u8 last_dev_op;
 void dev_runtime_info(u64 *title_id, u8 *flags) { *title_id = mock_title_id; *flags = mock_flags; }
-Result dev_request(FsFileSystem *sd, u8 *p, u32 len, u32 *out) { (void)sd; (void)p; (void)len; (void)out; return IO_FAILED; }
+void dev_ext_status(DevExtStatus *out) {
+    memset(out, 0, sizeof *out);
+    out->title_id = mock_title_id;
+    out->flags = mock_flags;
+    out->foreground = mock_fg;
+    out->charger_type = mock_charger;
+    out->cpu_hz = mock_cpu_hz;
+    out->gpu_hz = mock_gpu_hz;
+    out->mem_hz = mock_mem_hz;
+    out->soc_temp_mc = mock_soc_mc;
+    out->pcb_temp_mc = mock_pcb_mc;
+}
+Result dev_request(FsFileSystem *sd, u8 *p, u32 len, u32 *out) {
+    (void)sd;
+    last_dev_op = p[28];
+    if (p[28] == APP_CLOSE) {
+        if (len != 8) return BAD_IMAGE;
+        u64 pid = 42;
+        memcpy(p + 24, &pid, 8);
+        p[32] = 1;
+        *out = 9;
+        return 0;
+    }
+    return IO_FAILED;
+}
 void send_screen(void) {}
 Result install_request(u8 *p, u32 len, u32 *out) { (void)p; (void)len; (void)out; return IO_FAILED; }
 void install_stream_nca(void) {}
@@ -300,7 +329,7 @@ static void hash_and_sys_info(void) {
 
     // Unknown/future opcodes return INVALID cleanly without wedging subsequent commands.
     id++;
-    CHECK(control(30, 0, "", 0) == INVALID);
+    CHECK(control(32, 0, "", 0) == INVALID);
     CHECK(control(255, 0, "/big.bin", 8) == INVALID);
     // Old-host 32-byte path triggers exact 64-byte packet padding (32 header + 32 path -> 65 bytes).
     const char *pad32 = "/compat_exact_32byte_path_012345";
@@ -541,6 +570,43 @@ int main(void) {
     interrupted_log();
     hash_and_sys_info();
     replace_set_tests();
+
+    // Protocol 12: EXT_STATUS (48 B), SYS_INFO backward compat (25 B), and APP_CLOSE routing.
+    mock_title_id = 0x0100cd801ce5e000ULL;
+    mock_flags = 1 | 2 | 4;
+    mock_fg = 2;
+    CHECK(control(EXT_STATUS, 0, "", 0) == 0);
+    u32 ext_len = 0, cpu_hz = 0, gpu_hz = 0, mem_hz = 0;
+    s32 soc_mc = 0, pcb_mc = 0;
+    u64 ext_tid = 0;
+    memcpy(&ext_len, reply + 20, 4);
+    memcpy(&ext_tid, reply + 40, 8);
+    memcpy(&cpu_hz, reply + 52, 4);
+    memcpy(&gpu_hz, reply + 56, 4);
+    memcpy(&mem_hz, reply + 60, 4);
+    memcpy(&soc_mc, reply + 64, 4);
+    memcpy(&pcb_mc, reply + 68, 4);
+    CHECK(ext_len == 48 && ext_tid == 0x0100cd801ce5e000ULL && reply[48] == 7 && reply[49] == 2 && reply[50] == 2);
+    CHECK(cpu_hz == 1020000000u && gpu_hz == 307200000u && mem_hz == 1331200000u && soc_mc == 41500 && pcb_mc == 35200);
+    // Old SYS_INFO still returns exact 25 bytes for v0.4.0 host compatibility.
+    CHECK(control(SYS_INFO, 0, "", 0) == 0);
+    u32 sys_len = 0;
+    memcpy(&sys_len, reply + 20, 4);
+    CHECK(sys_len == 25);
+    // APP_CLOSE routes cleanly to dev_request.
+    u64 close_tid = 0x0100cd801ce5e000ULL;
+    last_dev_op = 0;
+    CHECK(control(APP_CLOSE, 0, &close_tid, 8) == 0 && last_dev_op == APP_CLOSE);
+    u32 cl_len = 0;
+    memcpy(&cl_len, reply + 20, 4);
+    CHECK(cl_len == 9 && reply[32] == 1);
+    // EXT_STATUS and APP_CLOSE return BUSY without aborting an active multi-slice HASH.
+    id++;
+    CHECK(control(HASH, 0, "/new.bin", 8) == 0 && reply[24] == 0);
+    CHECK(control(EXT_STATUS, 0, "", 0) == BUSY);
+    CHECK(control(APP_CLOSE, 0, &close_tid, 8) == BUSY);
+    while (reply[24] == 0) CHECK(control(HASH, 0, "", 0) == 0);
+    CHECK(reply[24] == 1);
 
     char cmd[160];
     snprintf(cmd, sizeof cmd, "rm -r '%s'", root);

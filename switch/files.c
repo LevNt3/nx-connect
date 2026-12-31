@@ -569,11 +569,38 @@ static Result process(u8 *p, u32 *out) {
         *out = 25;
         return 0;
     }
+    if (op == EXT_STATUS) {
+        if (len || size) return INVALID;
+        if (tx.opened || tx.listing || install_active()) return BUSY;
+        u64 free_bytes = UINT64_MAX, total_bytes = UINT64_MAX;
+        if (R_SUCCEEDED(mount_sd())) {
+            s64 v = 0;
+            if (R_SUCCEEDED(fsFsGetFreeSpace(&tx.sd, "/", &v)) && v >= 0) free_bytes = (u64)v;
+            if (R_SUCCEEDED(fsFsGetTotalSpace(&tx.sd, "/", &v)) && v >= 0) total_bytes = (u64)v;
+            reset();
+        }
+        DevExtStatus ext;
+        dev_ext_status(&ext);
+        memcpy(p + 24, &free_bytes, 8);
+        memcpy(p + 32, &total_bytes, 8);
+        memcpy(p + 40, &ext.title_id, 8);
+        p[48] = ext.flags;
+        p[49] = ext.foreground;
+        p[50] = ext.charger_type;
+        p[51] = 0;
+        memcpy(p + 52, &ext.cpu_hz, 4);
+        memcpy(p + 56, &ext.gpu_hz, 4);
+        memcpy(p + 60, &ext.mem_hz, 4);
+        memcpy(p + 64, &ext.soc_temp_mc, 4);
+        memcpy(p + 68, &ext.pcb_temp_mc, 4);
+        *out = 48;
+        return 0;
+    }
     if (op >= INST_NCA && op <= INST_LIST) {
         if (tx.opened || tx.listing) return BUSY;
         return install_request(p, len, out);
     }
-    if ((op >= BUILD_ID && op <= INPUT) || op == BOOT_INPUT) {
+    if ((op >= BUILD_ID && op <= INPUT) || op == BOOT_INPUT || op == APP_CLOSE) {
         if (tx.opened || tx.listing || install_active()) return BUSY;
         if (op == INSTALL || op == REBOOT) {
             Result rc = mount_sd();

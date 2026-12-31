@@ -163,7 +163,8 @@ fn decode(request: &[u8; 16], reply: &[u8], transport: &str, address: Option<Str
         "boot_select":reply[23]>=4, "lan_support":reply[23]>=5,
         "unlock_request":reply[23]>=6, "boot_unlock":reply[23]>=7, "lan_discovery":reply[23]>=8,
         "file_replace":reply[23]>=9, "title_pages":reply[23]>=10,
-        "file_hash":reply[23]>=11, "sys_info":reply[23]>=11, "replace_set":reply[23]>=11
+        "file_hash":reply[23]>=11, "sys_info":reply[23]>=11, "replace_set":reply[23]>=11,
+        "app_control":reply[23]>=12, "extended_status":reply[23]>=12
     });
     if let Some(addr) = address {
         obj["address"] = json!(addr);
@@ -198,12 +199,17 @@ pub(crate) enum Usb {
 
 pub(crate) fn status_on(usb: &Usb) -> HostResult<Value> {
     let mut st = usb.status()?;
-    if st["sys_info"] == true {
-        if let Some(extra) = files::query_sys_info(usb)? {
-            if let (Some(dst), Some(src)) = (st.as_object_mut(), extra.as_object()) {
-                for (k, v) in src {
-                    dst.insert(k.clone(), v.clone());
-                }
+    let extra = if st["extended_status"] == true {
+        files::query_ext_status(usb)?
+    } else if st["sys_info"] == true {
+        files::query_sys_info(usb)?
+    } else {
+        None
+    };
+    if let Some(extra) = extra {
+        if let (Some(dst), Some(src)) = (st.as_object_mut(), extra.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
             }
         }
     }
@@ -685,7 +691,7 @@ impl Server {
             return Err("restart requires confirm=true".into());
         }
         let auto_unlock = args.unlock.unwrap_or(true);
-        tokio::task::spawn_blocking(move || dev::reboot(args.target.as_deref(), auto_unlock))
+        tokio::task::spawn_blocking(move || dev::reboot(args.target.as_deref(), auto_unlock, false))
             .await
             .map_err(|e| e.to_string())?
             .map(|v| v.to_string())
@@ -922,7 +928,11 @@ Games
 
 Restarting and updating
   boot-entries                             list what the Switch can start
-  reboot --yes [--no-unlock] [TARGET]      restart, optionally into another entry
+  close --yes --title ID                   force-close a hung app ONLY if its 16-hex title ID matches
+                                           (WARNING: unsaved progress is lost; active saves can be damaged)
+  reboot --yes [--no-unlock] [--force] [TARGET]
+                                           restart; --force bypasses the running-game check
+                                           (WARNING: unsaved progress is lost; active saves can be damaged)
   build-id                                 show the running NX Connect build
   update EXEFS.NSP                         update NX Connect on the Switch
 
@@ -1131,11 +1141,15 @@ async fn run() -> HostResult<()> {
             println!("{}", with_cmd_context("lan-host", Some(host), lan::lan_set_host(host))?)
         }
         [cmd] if cmd == "boot-entries" => println!("{}", with_cmd_context("boot-entries", None, dev::boot_entries())?),
+        [cmd, rest @ ..] if cmd == "close" => {
+            let title_id = parse_close_args(rest)?;
+            println!("{}", with_cmd_context("close", Some(&title_id), dev::close_app(&title_id))?)
+        }
         [cmd, rest @ ..] if cmd == "reboot" => {
-            let (target, auto_unlock) = parse_reboot_args(rest)?;
+            let (target, auto_unlock, force) = parse_reboot_args(rest)?;
             println!(
                 "{}",
-                with_cmd_context("reboot", target.as_deref(), dev::reboot(target.as_deref(), auto_unlock))?
+                with_cmd_context("reboot", target.as_deref(), dev::reboot(target.as_deref(), auto_unlock, force))?
             )
         }
         [cmd, path] if cmd == "update" => {
@@ -1335,14 +1349,45 @@ fn extract_yes(args: &[String]) -> (bool, Vec<String>) {
     (yes, pos)
 }
 
-fn parse_reboot_args(args: &[String]) -> HostResult<(Option<String>, bool)> {
+fn parse_close_args(args: &[String]) -> HostResult<String> {
+    let mut yes = false;
+    let mut title_id: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--yes" => yes = true,
+            "--title" => {
+                i += 1;
+                if title_id.is_some() {
+                    return Err(NxError::usage("duplicate --title"));
+                }
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| NxError::usage("missing 16-hex title ID for --title"))?;
+                title_id = Some(val.clone());
+            }
+            other => return Err(NxError::usage(format!("unknown argument for close: {other}"))),
+        }
+        i += 1;
+    }
+    if !yes {
+        return Err(NxError::refused("close requires --yes"));
+    }
+    let tid = title_id.ok_or_else(|| NxError::usage("usage: nx-connect close --yes --title ID"))?;
+    let parsed = dev::parse_title_id(&tid)?;
+    Ok(format!("{parsed:016x}"))
+}
+
+fn parse_reboot_args(args: &[String]) -> HostResult<(Option<String>, bool, bool)> {
     let mut yes = false;
     let mut auto_unlock = true;
+    let mut force = false;
     let mut pos = Vec::new();
     for a in args {
         match a.as_str() {
             "--yes" => yes = true,
             "--no-unlock" => auto_unlock = false,
+            "--force" => force = true,
             s if s.starts_with('-') => return Err(NxError::usage(format!("unknown option for reboot: {s}"))),
             _ => pos.push(a.clone()),
         }
@@ -1351,9 +1396,9 @@ fn parse_reboot_args(args: &[String]) -> HostResult<(Option<String>, bool)> {
         return Err(NxError::refused("reboot requires --yes"));
     }
     if pos.len() > 1 {
-        return Err(NxError::usage("usage: nx-connect reboot --yes [--no-unlock] [TARGET]"));
+        return Err(NxError::usage("usage: nx-connect reboot --yes [--no-unlock] [--force] [TARGET]"));
     }
-    Ok((pos.into_iter().next(), auto_unlock))
+    Ok((pos.into_iter().next(), auto_unlock, force))
 }
 
 fn parse_replace_args(args: &[String]) -> HostResult<(files::ReplaceSpec, files::WritePolicy)> {
@@ -1511,6 +1556,11 @@ mod tests {
         assert_eq!(decode(req, &reply, "usb", None).unwrap()["file_hash"], true);
         assert_eq!(decode(req, &reply, "usb", None).unwrap()["sys_info"], true);
         assert_eq!(decode(req, &reply, "usb", None).unwrap()["replace_set"], true);
+        assert_eq!(decode(req, &reply, "usb", None).unwrap()["app_control"], false);
+        assert_eq!(decode(req, &reply, "usb", None).unwrap()["extended_status"], false);
+        reply[23] = 12;
+        assert_eq!(decode(req, &reply, "usb", None).unwrap()["app_control"], true);
+        assert_eq!(decode(req, &reply, "usb", None).unwrap()["extended_status"], true);
         reply[21] = 0;
         reply[23] = 0;
         assert!(decode(req, &reply[..23], "usb", None).is_err());
@@ -1593,16 +1643,46 @@ mod tests {
         .unwrap_err();
         assert_eq!(classify_error(&*dup_set), ExitKind::Usage);
 
-        // Reboot requires --yes (Refused = 5) and accepts --no-unlock in any order.
+        // Reboot requires --yes (Refused = 5) and accepts --no-unlock and --force in any order.
         let no_yes = parse_reboot_args(&s(&["Atmosphere"])).unwrap_err();
         assert_eq!(classify_error(&*no_yes), ExitKind::Refused);
         assert_eq!(
             parse_reboot_args(&s(&["--no-unlock", "--yes", "hekate"])).unwrap(),
-            (Some("hekate".into()), false)
+            (Some("hekate".into()), false, false)
+        );
+        assert_eq!(
+            parse_reboot_args(&s(&["--yes", "--force"])).unwrap(),
+            (None, true, true)
+        );
+        assert_eq!(
+            parse_reboot_args(&s(&["--force", "--no-unlock", "--yes", "0:1"])).unwrap(),
+            (Some("0:1".into()), false, true)
         );
         assert_eq!(
             parse_reboot_args(&s(&["--yes"])).unwrap(),
-            (None, true)
+            (None, true, false)
+        );
+
+        // close requires --yes (Refused = 5) and a valid 16-hex --title ID (Usage = 2).
+        assert_eq!(
+            classify_error(&*parse_close_args(&s(&["--title", "0100CD801CE5E000"])).unwrap_err()),
+            ExitKind::Refused
+        );
+        assert_eq!(
+            classify_error(&*parse_close_args(&s(&["--yes"])).unwrap_err()),
+            ExitKind::Usage
+        );
+        assert_eq!(
+            classify_error(&*parse_close_args(&s(&["--yes", "--title", "not-a-tid"])).unwrap_err()),
+            ExitKind::Usage
+        );
+        assert_eq!(
+            classify_error(&*parse_close_args(&s(&["--yes", "--title", "0000000000000000"])).unwrap_err()),
+            ExitKind::Usage
+        );
+        assert_eq!(
+            parse_close_args(&s(&["--title", "0100CD801CE5E000", "--yes"])).unwrap(),
+            "0100cd801ce5e000"
         );
     }
 

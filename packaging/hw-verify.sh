@@ -143,6 +143,25 @@ done
 FREE_BYTES=$(printf '%s' "$ST" | json_get sd_free_bytes)
 [ -n "$FREE_BYTES" ] && [ "$FREE_BYTES" -gt $((64 * 1024 * 1024)) ] || { echo "FAIL: <64 MiB free on SD ($FREE_BYTES)" >&2; exit 1; }
 
+if [ "$(printf '%s' "$ST" | json_get extended_status)" = "true" ]; then
+  echo "==> Verifying protocol 12 extended status (clocks, temps, charging, foreground) & close refusals"
+  python3 - "$ST" <<'PY'
+import json, sys
+st = json.loads(sys.argv[1])
+assert st.get("foreground") == "home", f"expected foreground=home on idle HOME, got {st.get('foreground')!r}"
+assert isinstance(st.get("charging"), bool) and st.get("charger_type") in ("none", "usb", "official", "unsupported"), st
+for k in ("cpu_mhz", "gpu_mhz", "mem_mhz"):
+    assert isinstance(st.get(k), (int, float)) and st[k] > 0, f"missing/invalid {k}: {st.get(k)!r}"
+for k in ("soc_temp_c", "pcb_temp_c"):
+    if k in st:
+        assert 5.0 <= st[k] <= 95.0, f"out-of-range {k}: {st[k]!r}"
+print(f"    clocks: CPU={st['cpu_mhz']} GPU={st['gpu_mhz']} MEM={st['mem_mhz']} MHz; temps: SoC={st.get('soc_temp_c')} PCB={st.get('pcb_temp_c')} C; charging={st['charging']} ({st['charger_type']}); fg={st['foreground']}")
+PY
+  expect_exit 5 run_nx close --title 0100CD801CE5E000
+  expect_exit 2 run_nx close --yes --title not-hex
+  expect_exit 5 run_nx close --yes --title 0100CD801CE5E000
+fi
+
 if [ "$ALLOW_LAN" -eq 0 ]; then
   echo "==> Taking HOME screenshot"
   run_nx screenshot "$TMP/home.jpg"
