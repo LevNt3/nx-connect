@@ -2,7 +2,24 @@
 
 All notable changes to NX Connect are documented in this file.
 
-## v0.4.0 (Release Candidate)
+## v0.5.0 — 2026-12-31
+
+Protocol capability version bumped to `12` (`"app_control":true`, `"extended_status":true`). Fully backward-compatible with v0.3.3 and v0.4.0 hosts and modules (`SYS_INFO` stays 25 bytes; `close` and `reboot --force` refuse cleanly with exit code `5` against older modules).
+
+### Added
+- **Guarded force-close (`close --yes --title ID`, CLI-only):** terminates the running application via `pm:shell` only if its 16-hex title ID matches `--title ID`; refuses with exit code `5` if idle or a different title is running. Never exposed in MCP and never run automatically.
+- **Forced reboot (`reboot --yes --force`, CLI-only):** last-resort recovery when `close` fails; plain `reboot --yes` continues to refuse while any application is running.
+- **Read-only hardware & foreground telemetry in `status`:** reports active `cpu_mhz`, `gpu_mhz`, `mem_mhz` (`clkrst`), `soc_temp_c` and `pcb_temp_c` (`ts`), `charging` and `charger_type` (`psm`), `running_hbl` (Atmosphère `pm:dmnt` cmd `65000`), and `foreground` (`"home_or_system_dialog"`, `"game"`, `"system_message"`, or `"unknown"`). Unreadable sensors are omitted without failing `status`.
+- **Foreground & `home_ready` documentation:** documents `home_or_system_dialog` and `home_ready` limits (`qlaunch`-internal modals such as `"The software was closed because an error occurred."` and lock screens require a `screenshot` to distinguish from clean HOME).
+
+### Not Tested on Hardware
+- Closing a genuinely frozen/hung game or a real GPU/driver (`nvdrv`/`vi`) freeze (live `close` and `reboot --yes --force` tests ran on `hbmenu`).
+- Windows and macOS host builds.
+- LAN over Wi-Fi with v0.5.0.
+- More than 128 titles on hardware.
+- Switch models other than Switch V2 (Mariko / Iowa).
+
+## v0.4.0 — 2026-12-30
 
 Protocol capability version bumped to `11` (`"file_hash":true`, `"sys_info":true`, `"replace_set":true`). Fully backward-compatible with v0.3.2/v0.3.3 hosts and modules (new operations refuse cleanly with exit code `5` and zero writes when paired with an older module).
 
