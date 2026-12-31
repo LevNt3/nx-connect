@@ -645,7 +645,7 @@ pub(crate) fn decode_ext_status(body: &[u8]) -> HostResult<Value> {
     let tid = u64::from_le_bytes(body[16..24].try_into()?);
     let flags = body[24];
     let fg = match body[25] {
-        1 => "home",
+        1 => "home_or_system_dialog",
         2 => "game",
         3 => "system_message",
         _ => "unknown",
@@ -2601,7 +2601,12 @@ mod tests {
             assert!(st2.get(k).is_none(), "expected unreadable {k} to be omitted");
         }
 
-        // 3. system_message + none charger + bad length rejected.
+        // 3. home_or_system_dialog, system_message + none charger + bad length rejected.
+        unavail[24] = 1;
+        unavail[25] = 1;
+        let st_home = decode_ext_status(&unavail).unwrap();
+        assert_eq!(st_home["home_ready"], true);
+        assert_eq!(st_home["foreground"], "home_or_system_dialog");
         unavail[25] = 3;
         unavail[26] = 0;
         let st3 = decode_ext_status(&unavail).unwrap();

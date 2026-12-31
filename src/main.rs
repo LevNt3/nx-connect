@@ -900,7 +900,8 @@ const USAGE: &str = "\
 usage: nx-connect COMMAND
 
 Console
-  status                                   show whether the Switch is connected
+  status                                   show connection, telemetry and foreground
+                                           (home_or_system_dialog/home_ready need a screenshot to confirm clean HOME)
   wait [--timeout SEC] [--settle SEC]      wait until connected and settled (exit 3 on timeout)
   watch                                    print the status every second
   screenshot NEW.jpg                       save what is on the screen

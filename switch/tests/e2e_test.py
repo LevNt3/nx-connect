@@ -503,13 +503,13 @@ def run_all(nx_bin: Path, server_bin: Path):
         with run_server(server_bin, sd8, ["--title-id", "0100AAAA11110000"]) as srv:
             r_wrong = cli(nx_bin, srv.port, ["close", "--yes", "--title", "0100CD801CE5E000"], base_env)
             assert r_wrong.returncode == 5 and "0100aaaa11110000" in r_wrong.stderr
-            # Matching title closes cleanly and transitions status back to running_title_id=none, foreground=home
+            # Matching title closes cleanly and transitions status back to running_title_id=none, foreground=home_or_system_dialog
             r_ok = cli(nx_bin, srv.port, ["close", "--yes", "--title", "0100AAAA11110000"], base_env)
             assert r_ok.returncode == 0, r_ok.stderr
             closed = json.loads(r_ok.stdout)
             assert closed["closed"] is True and closed["exited"] is True and closed["title_id"] == "0100aaaa11110000"
             st_after = json.loads(cli(nx_bin, srv.port, ["status"], base_env).stdout)
-            assert st_after["running_title_id"] == "none" and st_after["foreground"] == "home"
+            assert st_after["running_title_id"] == "none" and st_after["foreground"] == "home_or_system_dialog"
         with run_server(server_bin, sd8, ["--cap", "11", "--title-id", "0100CD801CE5E000"]) as srv:
             r_old_close = cli(nx_bin, srv.port, ["close", "--yes", "--title", "0100CD801CE5E000"], base_env)
             assert r_old_close.returncode == 5

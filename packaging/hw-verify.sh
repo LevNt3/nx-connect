@@ -148,7 +148,7 @@ if [ "$(printf '%s' "$ST" | json_get extended_status)" = "true" ]; then
   python3 - "$ST" <<'PY'
 import json, sys
 st = json.loads(sys.argv[1])
-assert st.get("foreground") == "home", f"expected foreground=home on idle HOME, got {st.get('foreground')!r}"
+assert st.get("foreground") == "home_or_system_dialog", f"expected foreground=home_or_system_dialog on idle HOME, got {st.get('foreground')!r}"
 assert isinstance(st.get("charging"), bool) and st.get("charger_type") in ("none", "usb", "official", "unsupported"), st
 for k in ("cpu_mhz", "gpu_mhz", "mem_mhz"):
     assert isinstance(st.get(k), (int, float)) and st[k] > 0, f"missing/invalid {k}: {st.get(k)!r}"
