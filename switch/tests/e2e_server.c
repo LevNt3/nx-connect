@@ -342,6 +342,15 @@ bool io_read_exact(void *buf, size_t len) {
 }
 
 Result lan_get_info(u8 out[8]) { memset(out, 0, 8); out[0] = 1; out[1] = 1; return 0; }
+Result lan_get_info_ext(u8 out[20]) {
+    memset(out, 0, 20);
+    out[0] = 1; out[1] = 1;
+    u16 port = 7331;
+    memcpy(out + 2, &port, 2);
+    out[4] = 127; out[5] = 0; out[6] = 0; out[7] = 1;
+    out[8] = 2; out[9] = 1; out[10] = 3;
+    return 0;
+}
 void dev_runtime_info(u64 *title_id, u8 *flags) {
     *title_id = g_title_id;
     *flags = g_status_calls >= g_home_ready_after ? 1 : 0;

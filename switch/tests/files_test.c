@@ -119,6 +119,7 @@ bool io_write_all(const void *buf, size_t n) {
     (void)buf; (void)n; return false;
 }
 Result lan_get_info(u8 out[8]) { (void)out; return IO_FAILED; }
+Result lan_get_info_ext(u8 out[20]) { (void)out; return IO_FAILED; }
 static u64 mock_title_id;
 static u8 mock_flags = 1;
 static u8 mock_fg = 1;

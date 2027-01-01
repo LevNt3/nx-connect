@@ -5,7 +5,7 @@ use crate::{
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{Read, Write},
@@ -442,12 +442,49 @@ impl LanLink {
     }
 }
 
-fn query_lan_info(tx: &mut Transfer) -> HostResult<Value> {
-    if tx.usb.status()?["lan_support"] != true {
-        return Err("update NX Connect on the Switch for Wi-Fi support".into());
-    }
-    let body = tx.control(LAN_INFO, 0, &[])?;
-    if body.len() != 8 {
+fn local_wifi_ssid_hash() -> Option<[u8; 8]> {
+    // Query the active local Wi-Fi SSID strictly in memory and hash immediately; never log the SSID.
+    #[cfg(target_os = "linux")]
+    let raw = {
+        std::process::Command::new("nmcli")
+            .args(["-t", "-f", "active,ssid", "dev", "wifi"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .find_map(|l| l.strip_prefix("yes:"))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                std::process::Command::new("iwgetid")
+                    .arg("-r")
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+    };
+    #[cfg(not(target_os = "linux"))]
+    let raw: Option<String> = None;
+
+    let ssid = raw?;
+    let digest = Sha256::digest(ssid.as_bytes());
+    let mut out = [0u8; 8];
+    out.copy_from_slice(&digest[..8]);
+    Some(out)
+}
+
+fn decode_lan_info(
+    body: &[u8],
+    transport: &str,
+    cfg: Option<LanConfig>,
+    host_ssid_hash: Option<[u8; 8]>,
+) -> HostResult<Value> {
+    if body.len() != 8 && body.len() != 20 {
         return Err("invalid LAN_INFO reply".into());
     }
     let enabled = body[0] != 0;
@@ -459,19 +496,58 @@ fn query_lan_info(tx: &mut Transfer) -> HostResult<Value> {
     } else {
         Some(Ipv4Addr::from(ip_bytes).to_string())
     };
-    let cfg = config().ok();
     let configured = cfg
         .as_ref()
         .and_then(|c| c.host.as_ref().map(|h| format!("{h}:{}", c.port)));
-    Ok(json!({
-        "transport": tx.usb.transport_name(),
+    let mut obj = json!({
+        "transport": transport,
         "enabled": enabled,
         "listening": listening,
         "port": port,
         "switch_ip": ip,
         "host_configured": configured,
         "trusted_subnets": cfg.map(|c| c.allow_cidr.split(',').map(str::to_string).collect::<Vec<_>>()),
-    }))
+    });
+    if body.len() == 20 {
+        let link_state = match body[8] {
+            0 => "down",
+            1 => "connecting",
+            2 => "connected",
+            _ => "unknown",
+        };
+        let conn_type = match body[9] {
+            1 => "wifi",
+            2 => "ethernet",
+            _ => "none",
+        };
+        obj["link_state"] = json!(link_state);
+        obj["connection_type"] = json!(conn_type);
+        if body[10] <= 3 {
+            obj["wifi_bars"] = json!(body[10]);
+        }
+        let network_match = if (body[11] & 1) != 0 {
+            match host_ssid_hash {
+                Some(h) if h[..] == body[12..20] => "same",
+                Some(_) => "different",
+                None => "unknown",
+            }
+        } else {
+            "unknown"
+        };
+        obj["network_match"] = json!(network_match);
+    }
+    Ok(obj)
+}
+
+fn query_lan_info(tx: &mut Transfer) -> HostResult<Value> {
+    if tx.usb.status()?["lan_support"] != true {
+        return Err("update NX Connect on the Switch for Wi-Fi support".into());
+    }
+    let body = match tx.control(LAN_INFO, 0, &[1]) {
+        Ok(b) if b.len() == 20 => b.to_vec(),
+        _ => tx.control(LAN_INFO, 0, &[])?.to_vec(),
+    };
+    decode_lan_info(&body, tx.usb.transport_name(), config().ok(), local_wifi_ssid_hash())
 }
 
 pub fn lan_status() -> HostResult<Value> {
@@ -780,5 +856,46 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_secs(1));
         drop(cli);
         trickle.join().unwrap();
+    }
+
+    #[test]
+    fn lan_info_v2_reports_link_state_and_privacy_safe_network_match() {
+        let secret_ssid = "MyPrivateHomeSSID-DoNotLeak";
+        let sw_hash = Sha256::digest(secret_ssid.as_bytes());
+        let other_hash = Sha256::digest(b"GuestNetwork");
+        let mut h_same = [0u8; 8];
+        let mut h_other = [0u8; 8];
+        h_same.copy_from_slice(&sw_hash[..8]);
+        h_other.copy_from_slice(&other_hash[..8]);
+
+        let mut ext = [0u8; 20];
+        ext[0] = 1;
+        ext[1] = 1;
+        ext[2..4].copy_from_slice(&7331u16.to_le_bytes());
+        ext[4..8].copy_from_slice(&[192, 168, 1, 117]);
+        ext[8] = 2; // connected
+        ext[9] = 1; // wifi
+        ext[10] = 3; // 3 bars
+        ext[11] = 1; // ssid hash valid
+        ext[12..20].copy_from_slice(&h_same);
+
+        let same = decode_lan_info(&ext, "usb", None, Some(h_same)).unwrap();
+        assert_eq!(same["link_state"], "connected");
+        assert_eq!(same["connection_type"], "wifi");
+        assert_eq!(same["wifi_bars"], 3);
+        assert_eq!(same["network_match"], "same");
+        assert!(!same.to_string().contains(secret_ssid));
+
+        let diff = decode_lan_info(&ext, "usb", None, Some(h_other)).unwrap();
+        assert_eq!(diff["network_match"], "different");
+
+        let unk = decode_lan_info(&ext, "usb", None, None).unwrap();
+        assert_eq!(unk["network_match"], "unknown");
+
+        // v1 (8-byte) reply from 0.3.3..0.5.0 modules still decodes cleanly without v2 fields.
+        let v1 = decode_lan_info(&ext[..8], "usb", None, Some(h_same)).unwrap();
+        assert_eq!(v1["listening"], true);
+        assert!(v1.get("link_state").is_none());
+        assert!(v1.get("network_match").is_none());
     }
 }

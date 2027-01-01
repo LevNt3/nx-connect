@@ -567,10 +567,17 @@ static Result process(u8 *p, u32 *out) {
     memcpy(&len, p + 24, 4);
     u8 op = p[28];
     if (op == LAN_INFO) {
-        if (len) return INVALID;
-        Result rc = lan_get_info(p + 24);
-        if (R_SUCCEEDED(rc)) *out = 8;
-        return rc;
+        if (len == 0) {
+            Result rc = lan_get_info(p + 24);
+            if (R_SUCCEEDED(rc)) *out = 8;
+            return rc;
+        }
+        if (len == 1 && p[32] == 1) {
+            Result rc = lan_get_info_ext(p + 24);
+            if (R_SUCCEEDED(rc)) *out = 20;
+            return rc;
+        }
+        return INVALID;
     }
     if (op == SYS_INFO) {
         if (len || size) return INVALID;

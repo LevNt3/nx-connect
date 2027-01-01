@@ -128,7 +128,25 @@ LAN_INFO=$(run_usb lan-status)
 SWITCH_IP=$(printf '%s' "$LAN_INFO" | json_get switch_ip)
 SWITCH_PORT=$(printf '%s' "$LAN_INFO" | json_get port)
 [ -n "$SWITCH_IP" ] || { echo "FAIL: Switch has no Wi-Fi IP" >&2; exit 5; }
-echo "    Switch LAN OK: ${SWITCH_IP}:${SWITCH_PORT} (lan.ini untouched)"
+LINK_STATE=$(printf '%s' "$LAN_INFO" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("link_state",""))')
+NET_MATCH=$(printf '%s' "$LAN_INFO" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("network_match",""))')
+[ "$LINK_STATE" != "down" ] || { echo "FAIL: Switch Wi-Fi link_state is down (check Switch Wi-Fi)" >&2; exit 3; }
+[ "$NET_MATCH" != "different" ] || { echo "FAIL: Switch and laptop are on DIFFERENT Wi-Fi networks (network_match=different); put both on the same non-isolated LAN before updating" >&2; exit 3; }
+echo "    Switch LAN OK: ${SWITCH_IP}:${SWITCH_PORT} (link=${LINK_STATE:-legacy} network_match=${NET_MATCH:-legacy}, lan.ini untouched)"
+
+echo "==> Checking network reachability to ${SWITCH_IP}:${SWITCH_PORT} BEFORE any update or restart"
+python3 - "$SWITCH_IP" "$SWITCH_PORT" <<'PY'
+import socket, sys
+ip, port = sys.argv[1], int(sys.argv[2])
+try:
+    s = socket.create_connection((ip, port), timeout=2.5)
+    s.close()
+    print(f"    TCP reachability OK: {ip}:{port}")
+except OSError as e:
+    print(f"FAIL: cannot reach Switch at {ip}:{port} over the network before update ({e}).", file=sys.stderr)
+    print("      Check that laptop and Switch are on the same non-isolated Wi-Fi network (not a guest network / AP client isolation). Stopping with 0 updates and 0 restarts.", file=sys.stderr)
+    sys.exit(3)
+PY
 
 if [ -n "$UPDATE_NSP" ]; then
   WANT_NSP_SHA=$(sha256_local "$UPDATE_NSP")

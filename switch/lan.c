@@ -364,7 +364,13 @@ static bool trusted_pair(u32 local, u32 peer) {
 static u32 current_ip(void) {
     u32 ip = 0;
     if (R_SUCCEEDED(nifmInitialize(NifmServiceType_User))) {
-        nifmGetCurrentIpAddress(&ip);
+        NifmInternetConnectionType ct = 0;
+        u32 bars = 0;
+        NifmInternetConnectionStatus st = 0;
+        // Require nifm to report a live or connecting link; 0xd46ed means Wi-Fi/Ethernet is down.
+        if (R_SUCCEEDED(nifmGetInternetConnectionStatus(&ct, &bars, &st))) {
+            if (R_FAILED(nifmGetCurrentIpAddress(&ip))) ip = 0;
+        }
         nifmExit();
     }
     return ip;
@@ -502,14 +508,64 @@ void lan_init(u8 model, u8 fw_major, u8 fw_minor, u8 fw_micro) {
 }
 
 Result lan_get_info(u8 out[8]) {
+    u32 ip = current_ip();
+    out[0] = g_lan_enabled;
+    out[1] = (ip != 0) ? g_lan_listening : 0;
+    memcpy(out + 2, &g_lan_port, 2);
+    memcpy(out + 4, &ip, 4); // Network byte order (0 when link is down)
+    return 0;
+}
+
+// Extended 20-byte LAN_INFO reply: adds link_state, conn_type, wifi_bars, and an
+// 8-byte SHA-256 fingerprint of the current Wi-Fi SSID (never transmitting the raw SSID).
+Result lan_get_info_ext(u8 out[20]) {
+    memset(out, 0, 20);
     u32 ip = 0;
+    u8 link_state = 0; // 0=down, 1=connecting, 2=connected
+    u8 conn_type = 0;  // 0=none, 1=wifi, 2=ethernet
+    u8 wifi_bars = 255;
+    u8 ssid_flags = 0;
+    u8 ssid_hash[8] = {0};
+
     if (R_SUCCEEDED(nifmInitialize(NifmServiceType_User))) {
-        nifmGetCurrentIpAddress(&ip);
+        NifmInternetConnectionType ct = 0;
+        u32 bars = 0;
+        NifmInternetConnectionStatus st = 0;
+        if (R_SUCCEEDED(nifmGetInternetConnectionStatus(&ct, &bars, &st))) {
+            link_state = (st == NifmInternetConnectionStatus_Connected) ? 2 : 1;
+            if (ct == NifmInternetConnectionType_WiFi) {
+                conn_type = 1;
+                if (bars <= 3) wifi_bars = (u8)bars;
+            } else if (ct == NifmInternetConnectionType_Ethernet) {
+                conn_type = 2;
+            }
+            if (R_FAILED(nifmGetCurrentIpAddress(&ip))) ip = 0;
+            if (ip == 0) link_state = 0;
+            if (conn_type == 1) {
+                NifmNetworkProfileData prof;
+                memset(&prof, 0, sizeof prof);
+                if (R_SUCCEEDED(nifmGetCurrentNetworkProfile(&prof))) {
+                    size_t slen = prof.wireless_setting_data.ssid_len;
+                    if (slen > 0 && slen <= 32) {
+                        u8 digest[SHA256_HASH_SIZE];
+                        sha256CalculateHash(digest, prof.wireless_setting_data.ssid, slen);
+                        memcpy(ssid_hash, digest, 8);
+                        ssid_flags = 1;
+                    }
+                }
+            }
+        }
         nifmExit();
     }
+
     out[0] = g_lan_enabled;
-    out[1] = g_lan_listening;
+    out[1] = (ip != 0 && link_state > 0) ? g_lan_listening : 0;
     memcpy(out + 2, &g_lan_port, 2);
-    memcpy(out + 4, &ip, 4); // Network byte order (from nifmGetCurrentIpAddress)
+    memcpy(out + 4, &ip, 4);
+    out[8] = link_state;
+    out[9] = conn_type;
+    out[10] = wifi_bars;
+    out[11] = ssid_flags;
+    memcpy(out + 12, ssid_hash, 8);
     return 0;
 }
