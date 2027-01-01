@@ -2,6 +2,22 @@
 
 All notable changes to NX Connect are documented in this file.
 
+## Unreleased (Wi-Fi reliability, security, & v1.0 prep — pending Run 1 hardware check)
+
+Fully backward-compatible with v0.3.3–v0.5.0 hosts and Switch modules (`LAN_INFO` v1 8-byte reply preserved; new v2 20-byte reply is opt-in).
+
+### Added
+- **Real Wi-Fi link state & keyed SSID match in `lan-status` (`LAN_INFO` v2):** queries `nifmGetInternetConnectionStatus()` so `listening` and `switch_ip` reflect real link state (`link_state`, `connection_type`, `wifi_bars`), and compares networks via a per-request 8-byte nonce + `HMAC-SHA256` keyed by the shared LAN token (`network_match`: `"same"`, `"different"`, or `"unknown"` — never transmits the raw SSID or an unsalted hash, and omits the tag when LAN is disabled).
+- **Automated Wi-Fi hardware check (`packaging/hw-lan-verify.sh`):** pre-update TCP reachability gate (stops with zero updates/restarts if the Switch isn't reachable over Wi-Fi), disposable 0 B–8 MiB transfers + `replace-set`, `lan.ini` refusal checks, unauthenticated flood & preemption test, USB-first check, and `--rollback-on-fail`.
+- **Installer checksum verification & uninstall (`install.sh`, `install.ps1`):** downloads and verifies `SHA256SUMS` before extracting or replacing binaries (failing closed if `SHA256SUMS` is missing or mismatched), atomic staging in `install.sh`, `NX_INSTALL_DIR` and `NX_UNINSTALL=1`, plus offline lifecycle verification (`packaging/test-install-lifecycle.sh`).
+- **v1.0 readiness checklist (`docs/V1.md`):** stability contract, grounded status table, and minimum grouped hardware run plan.
+- **Bad-network & security fault harness (`switch/tests/lan_fault_test.py`):** 12 automated tests covering fragmentation, mid-transfer drops, trickle deadlines, 401/403 handling, unauth floods, and active-transfer isolation.
+
+### Fixed
+- **Switch LAN reliability & preemption (`switch/lan.c`, `switch/lan_proto.h`):** releases `lan_lock()` between idle commands so USB and discovery aren't blocked; enforces a 2 s pre-auth deadline, NUL/duplicate-header/HTTP-1.x validation, strict digit-only CIDR parsing, and `POLLNVAL` handling; preempts idle sessions only *after* a new client passes `trusted_pair()` + Bearer auth (non-blocking candidate handling, never interrupting active transfers or blocking on candidate `GET /status`); fast-polls DHCP (1 s check / 0.5 s rebind) after sleep/wake or IP changes.
+- **Switch LAN ACL (`switch/files.c`):** blocks LAN sessions from reading, hashing, listing, renaming, replacing, or deleting `/config/nx-connect` (including FAT `~N` short-name aliases and `MOVE`/`REMOVE` of `/config`), while keeping USB `lan-setup` working.
+- **Host LAN resilience (`src/lan.rs`, `src/files.rs`, `src/main.rs`):** 4-round UDP discovery with unicast fallback and IP-change recovery; bounded 8 s connect/handshake deadlines (never retrying 401/403); maps Linux `WouldBlock` timeouts to exit code `3` (`Disconnected`); skips `ABORT` on dead LAN sockets; clamps low `--limit-rate` sub-chunks; checks `lan-host` against `allow_cidr`; sets `0o700` on `~/.config/nx-connect`.
+
 ## v0.5.0 — 2026-12-31
 
 Protocol capability version bumped to `12` (`"app_control":true`, `"extended_status":true`). Fully backward-compatible with v0.3.3 and v0.4.0 hosts and modules (`SYS_INFO` stays 25 bytes; `close` and `reboot --force` refuse cleanly with exit code `5` against older modules).

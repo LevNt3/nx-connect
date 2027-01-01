@@ -51,10 +51,10 @@ main() {
 
   echo "Downloading $zip and SHA256SUMS..."
   curl -fsSL -o "$tmp/$zip" "$base/$zip"
-  curl -fsSL -o "$tmp/SHA256SUMS" "$base/SHA256SUMS"
-  expected=$(awk -v f="$zip" '$2 == f {print $1; exit}' "$tmp/SHA256SUMS")
-  [ -n "$expected" ] || fail "SHA256SUMS does not list $zip."
-  actual=$(sha256_file "$tmp/$zip")
+  curl -fsSL -o "$tmp/SHA256SUMS" "$base/SHA256SUMS" || fail "SHA256SUMS is missing or unreachable at $base/SHA256SUMS; refusing unverified install."
+  expected=$(awk -v f="$zip" '{sub(/\r$/, ""); sub(/^\*/, "", $2); if ($2 == f && $1 ~ /^[0-9a-fA-F]{64}$/) {print tolower($1); exit}}' "$tmp/SHA256SUMS")
+  [ -n "$expected" ] || fail "SHA256SUMS does not list a valid SHA-256 for $zip."
+  actual=$(sha256_file "$tmp/$zip" | tr 'A-F' 'a-f')
   [ "$actual" = "$expected" ] || fail "checksum mismatch for $zip (expected $expected, got $actual)."
 
   if command -v unzip >/dev/null; then unzip -q "$tmp/$zip" -d "$tmp"

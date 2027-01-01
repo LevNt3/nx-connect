@@ -54,7 +54,7 @@ static inline int nx_cand_step(NxCand *c) {
 }
 
 static inline void nx_send_http_nowait(int fd, const char *status, const char *body) {
-    char resp[256];
+    char resp[512];
     int blen = body ? (int)strlen(body) : 0;
     int n = snprintf(resp, sizeof resp,
         "HTTP/1.1 %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
@@ -77,12 +77,35 @@ static inline bool nx_is_private_ipv4(uint32_t ip) {
            ((ip & 0xffff0000u) == 0xc0a80000u);
 }
 
+static inline bool nx_parse_u8_dec(const char **p, unsigned *out) {
+    const char *s = *p;
+    if (*s < '0' || *s > '9') return false;
+    unsigned v = 0;
+    int digits = 0;
+    while (*s >= '0' && *s <= '9') {
+        if (++digits > 3) return false;
+        v = v * 10u + (unsigned)(*s++ - '0');
+    }
+    if (v > 255u) return false;
+    *p = s;
+    *out = v;
+    return true;
+}
+
 static inline bool nx_parse_cidr(const char *s, uint32_t *net_out, uint32_t *mask_out) {
-    unsigned a, b, c, d, prefix;
-    char extra;
-    if (sscanf(s, "%u.%u.%u.%u/%u%c", &a, &b, &c, &d, &prefix, &extra) != 5) return false;
-    if (a > 255 || b > 255 || c > 255 || d > 255 || prefix < 8 || prefix > 32) return false;
-    uint32_t ip = (a << 24) | (b << 16) | (c << 8) | d;
+    if (!s) return false;
+    unsigned oct[4], prefix = 0;
+    const char *p = s;
+    for (int i = 0; i < 4; ++i) {
+        if (!nx_parse_u8_dec(&p, &oct[i])) return false;
+        if (i < 3) {
+            if (*p++ != '.') return false;
+        } else if (*p++ != '/') {
+            return false;
+        }
+    }
+    if (!nx_parse_u8_dec(&p, &prefix) || *p != '\0' || prefix < 8 || prefix > 32) return false;
+    uint32_t ip = (oct[0] << 24) | (oct[1] << 16) | (oct[2] << 8) | oct[3];
     uint32_t mask = prefix == 32 ? 0xffffffffu : (~0u << (32 - prefix));
     uint32_t net = ip & mask;
     if (!nx_is_private_ipv4(net) || !nx_is_private_ipv4(net | ~mask)) return false;
@@ -110,7 +133,7 @@ static inline bool nx_valid_token(const char *s, size_t n) {
 }
 
 static inline bool nx_const_time_eq(const char *a, size_t alen, const char *b, size_t blen) {
-    uint8_t diff = (alen != blen) ? 1u : 0u;
+    volatile uint8_t diff = (alen != blen) ? 1u : 0u;
     for (size_t i = 0; i < blen; ++i) {
         uint8_t ca = i < alen ? (uint8_t)a[i] : 0u;
         diff |= (uint8_t)(ca ^ (uint8_t)b[i]);
@@ -126,7 +149,7 @@ static inline bool nx_check_request_line(const char *hdr, const char *method_pat
 }
 
 static inline bool nx_check_bearer_auth(const char *headers, const char *tok, size_t tok_len) {
-    if (!tok_len) return false;
+    if (!headers || !tok || !tok_len) return false;
     const char *p = strstr(headers, "\r\n");
     if (!p) return false;
     p += 2;
@@ -151,7 +174,7 @@ static inline bool nx_check_bearer_auth(const char *headers, const char *tok, si
         }
         p = eol + 2;
     }
-    return seen_auth && matched;
+    return p[0] == '\r' && p[1] == '\n' && seen_auth && matched;
 }
 
 static inline bool nx_send_all_timeout(int fd, const void *buf, size_t len, int timeout_ms) {
@@ -203,6 +226,7 @@ static inline bool nx_recv_http_headers(
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) return false;
         if (nfds == 2 && (fds[1].revents & POLLIN)) on_udp(udp_fd);
+        if (fds[0].revents & POLLNVAL) return false;
         if (!(fds[0].revents & (POLLIN | POLLHUP | POLLERR))) continue;
         char c = 0;
         ssize_t n = recv(fd, &c, 1, 0);

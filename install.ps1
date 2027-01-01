@@ -8,9 +8,13 @@
   try {
     Write-Host 'Downloading nx-connect-windows.zip and SHA256SUMS...'
     Invoke-WebRequest -UseBasicParsing "$base/nx-connect-windows.zip" -OutFile "$tmp/app.zip"
-    Invoke-WebRequest -UseBasicParsing "$base/SHA256SUMS" -OutFile "$tmp/SHA256SUMS"
-    $line = (Get-Content "$tmp/SHA256SUMS") | Where-Object { $_ -match '\bnx-connect-windows\.zip$' } | Select-Object -First 1
-    if (-not $line) { throw 'SHA256SUMS does not list nx-connect-windows.zip.' }
+    try {
+      Invoke-WebRequest -UseBasicParsing "$base/SHA256SUMS" -OutFile "$tmp/SHA256SUMS"
+    } catch {
+      throw "SHA256SUMS is missing or unreachable at $base/SHA256SUMS; refusing unverified install."
+    }
+    $line = (Get-Content "$tmp/SHA256SUMS") | Where-Object { $_ -match '^[0-9a-fA-F]{64}\s+\*?nx-connect-windows\.zip\s*$' } | Select-Object -First 1
+    if (-not $line) { throw 'SHA256SUMS does not list a valid SHA-256 for nx-connect-windows.zip.' }
     $expected = ($line -split '\s+')[0].ToLowerInvariant()
     $actual = (Get-FileHash "$tmp/app.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actual -ne $expected) { throw "Checksum mismatch for nx-connect-windows.zip (expected $expected, got $actual)." }

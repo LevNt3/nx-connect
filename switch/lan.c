@@ -127,7 +127,7 @@ static bool load_lan_config(void) {
                 if (!strcasecmp(p, "enabled")) {
                     enabled = !strcmp(val, "1") || !strcasecmp(val, "true");
                 } else if (!strcasecmp(p, "port")) {
-                    nx_parse_port(val, &port);
+                    if (!nx_parse_port(val, &port)) return false;
                 } else if (!strcasecmp(p, "token")) {
                     size_t n = strlen(val);
                     if (nx_valid_token(val, n) && n < sizeof(tok)) memcpy(tok, val, n + 1);
@@ -166,25 +166,30 @@ static void send_http(int fd, const char *status, const char *ctype, const char 
     }
 }
 
-static void send_status_http(int fd) {
+static void format_status_json(char body[256]) {
     u8 st[24] = {0};
     memcpy(st, "NXSTAT0100000000", 16);
     fill_status_packet(st);
-    char body[256];
     if (st[20] <= 100) {
-        snprintf(body, sizeof body,
+        snprintf(body, 256,
             "{\"connected\":true,\"transport\":\"lan\",\"os\":\"Atmosphère\","
             "\"product_model_id\":%u,\"firmware\":\"%u.%u.%u\",\"battery_percent\":%u,"
             "\"transfer_version\":%u,\"file_management\":%s,\"lan_support\":true}",
             st[16], st[17], st[18], st[19], st[20], st[21], st[22] ? "true" : "false");
     } else {
-        snprintf(body, sizeof body,
+        snprintf(body, 256,
             "{\"connected\":true,\"transport\":\"lan\",\"os\":\"Atmosphère\","
             "\"product_model_id\":%u,\"firmware\":\"%u.%u.%u\",\"battery_percent\":null,"
             "\"transfer_version\":%u,\"file_management\":%s,\"lan_support\":true}",
             st[16], st[17], st[18], st[19], st[21], st[22] ? "true" : "false");
     }
-    send_http(fd, "200 OK", "application/json", body);
+}
+
+static void send_status_http(int fd, bool nowait) {
+    char body[256];
+    format_status_json(body);
+    if (nowait) nx_send_http_nowait(fd, "200 OK", body);
+    else send_http(fd, "200 OK", "application/json", body);
 }
 
 static void configure_session_sock(int fd) {
@@ -210,7 +215,7 @@ static void handle_client(int fd, int udp_fd, int srv_fd, u32 bind_ip) {
     }
 
     if (nx_check_request_line(hdr, "GET /status")) {
-        send_status_http(fd);
+        send_status_http(fd, false);
         close(fd);
         return;
     }
@@ -285,7 +290,8 @@ static void handle_client(int fd, int udp_fd, int srv_fd, u32 bind_ip) {
                         nx_send_http_nowait(cand.fd, "401 Unauthorized", "{\"error\":\"unauthorized\"}");
                         nx_cand_close(&cand);
                     } else if (nx_check_request_line(cand.hdr, "GET /status")) {
-                        send_status_http(cand.fd);
+                        // Never block the active session while replying to a candidate status probe.
+                        send_status_http(cand.fd, true);
                         nx_cand_close(&cand);
                     } else if (!nx_check_request_line(cand.hdr, "POST /session")) {
                         nx_send_http_nowait(cand.fd, "404 Not Found", "{\"error\":\"not found\"}");
@@ -296,6 +302,7 @@ static void handle_client(int fd, int udp_fd, int srv_fd, u32 bind_ip) {
                         fd = cand.fd;
                         cand.fd = -1;
                         cand.pos = 0;
+                        cand.deadline = 0;
                         configure_session_sock(fd);
                         deadline = nx_mono_ms() + 5000;
                     } else {
@@ -307,6 +314,9 @@ static void handle_client(int fd, int udp_fd, int srv_fd, u32 bind_ip) {
                 socklen_t plen = sizeof peer;
                 int c = accept(srv_fd, (struct sockaddr *)&peer, &plen);
                 if (c >= 0) {
+                    struct timeval pre_tv = {.tv_sec = 2, .tv_usec = 0};
+                    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &pre_tv, sizeof pre_tv);
+                    setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &pre_tv, sizeof pre_tv);
                     int one = 1;
                     setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
                     if (!trusted_pair(ntohl(current_ip()), ntohl(peer.sin_addr.s_addr))) {
@@ -517,15 +527,16 @@ Result lan_get_info(u8 out[8]) {
 }
 
 // Extended 20-byte LAN_INFO reply: adds link_state, conn_type, wifi_bars, and an
-// 8-byte SHA-256 fingerprint of the current Wi-Fi SSID (never transmitting the raw SSID).
-Result lan_get_info_ext(u8 out[20]) {
+// 8-byte HMAC-SHA256 tag of (domain || nonce || ssid) keyed by the shared LAN token
+// (never transmitting the raw SSID or an unsalted dictionary-guessable hash).
+Result lan_get_info_ext(const u8 nonce[8], u8 out[20]) {
     memset(out, 0, 20);
     u32 ip = 0;
     u8 link_state = 0; // 0=down, 1=connecting, 2=connected
     u8 conn_type = 0;  // 0=none, 1=wifi, 2=ethernet
     u8 wifi_bars = 255;
     u8 ssid_flags = 0;
-    u8 ssid_hash[8] = {0};
+    u8 ssid_tag[8] = {0};
 
     if (R_SUCCEEDED(nifmInitialize(NifmServiceType_User))) {
         NifmInternetConnectionType ct = 0;
@@ -541,15 +552,19 @@ Result lan_get_info_ext(u8 out[20]) {
             }
             if (R_FAILED(nifmGetCurrentIpAddress(&ip))) ip = 0;
             if (ip == 0) link_state = 0;
-            if (conn_type == 1) {
+            if (conn_type == 1 && g_lan_enabled && g_token_len > 0 && nonce) {
                 NifmNetworkProfileData prof;
                 memset(&prof, 0, sizeof prof);
                 if (R_SUCCEEDED(nifmGetCurrentNetworkProfile(&prof))) {
                     size_t slen = prof.wireless_setting_data.ssid_len;
                     if (slen > 0 && slen <= 32) {
-                        u8 digest[SHA256_HASH_SIZE];
-                        sha256CalculateHash(digest, prof.wireless_setting_data.ssid, slen);
-                        memcpy(ssid_hash, digest, 8);
+                        u8 msg[16 + 32];
+                        memcpy(msg, "NXSSID01", 8);
+                        memcpy(msg + 8, nonce, 8);
+                        memcpy(msg + 16, prof.wireless_setting_data.ssid, slen);
+                        u8 mac[SHA256_HASH_SIZE];
+                        hmacSha256CalculateMac(mac, g_token, g_token_len, msg, 16 + slen);
+                        memcpy(ssid_tag, mac, 8);
                         ssid_flags = 1;
                     }
                 }
@@ -566,6 +581,6 @@ Result lan_get_info_ext(u8 out[20]) {
     out[9] = conn_type;
     out[10] = wifi_bars;
     out[11] = ssid_flags;
-    memcpy(out + 12, ssid_hash, 8);
+    memcpy(out + 12, ssid_tag, 8);
     return 0;
 }

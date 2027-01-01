@@ -20,7 +20,7 @@ case "$(uname -s) $(uname -m)" in
   *) echo "unsupported host for install.sh test" >&2; exit 0 ;;
 esac
 
-mkdir -p "$TMP/dist1" "$TMP/dist2" "$TMP/bad" "$TMP/prefix"
+mkdir -p "$TMP/dist1" "$TMP/dist2" "$TMP/bad" "$TMP/nosums" "$TMP/prefix"
 
 # Build v1 and v2 mock bundles using a tiny wrapper script around the real binary so we can verify upgrades cleanly.
 make_bundle() {
@@ -50,8 +50,16 @@ PY
 
 make_bundle "$TMP/dist1" "0.5.0-test1"
 make_bundle "$TMP/dist2" "0.5.1-test2"
+# Exercise binary-mode '*' prefix and CRLF line endings in SHA256SUMS on dist2.
+python3 - "$TMP/dist2/SHA256SUMS" <<'PY'
+import sys
+p = sys.argv[1]
+h, name = open(p).read().strip().split()
+open(p, "wb").write(f"{h.upper()} *{name}\r\n".encode())
+PY
 cp "$TMP/dist2/$ZIP" "$TMP/bad/$ZIP"
 printf '0000000000000000000000000000000000000000000000000000000000000000  %s\n' "$ZIP" > "$TMP/bad/SHA256SUMS"
+cp "$TMP/dist2/$ZIP" "$TMP/nosums/$ZIP"
 
 PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
 python3 -m http.server "$PORT" --bind 127.0.0.1 -d "$TMP" >/dev/null 2>&1 &
@@ -71,7 +79,15 @@ fi
 grep -q "checksum mismatch" "$TMP/bad.err"
 [ "$("$TMP/prefix/nx-connect" --version)" = "nx-connect 0.5.0-test1" ]
 
-echo "==> 3. In-place upgrade to new version"
+echo "==> 2b. Missing SHA256SUMS fails closed before modifying installed binary"
+if NX_INSTALL_DIR="$TMP/prefix" NX_RELEASE_URL="http://127.0.0.1:$PORT/nosums" sh "$REPO_ROOT/install.sh" 2>"$TMP/nosums.err"; then
+  echo "FAIL: missing SHA256SUMS was not rejected!" >&2
+  exit 1
+fi
+grep -q "SHA256SUMS is missing" "$TMP/nosums.err"
+[ "$("$TMP/prefix/nx-connect" --version)" = "nx-connect 0.5.0-test1" ]
+
+echo "==> 3. In-place upgrade to new version (also verifies uppercase + '*'/CRLF SHA256SUMS)"
 NX_INSTALL_DIR="$TMP/prefix" NX_RELEASE_URL="http://127.0.0.1:$PORT/dist2" sh "$REPO_ROOT/install.sh"
 [ "$("$TMP/prefix/nx-connect" --version)" = "nx-connect 0.5.1-test2" ]
 

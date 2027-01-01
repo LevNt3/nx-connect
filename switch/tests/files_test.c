@@ -2,6 +2,7 @@
 #include "../dev.h"
 #include "../files.h"
 #include "../foreground.h"
+#include "../lan.h"
 #include "../lan_proto.h"
 #include <fcntl.h>
 #include <stdio.h>
@@ -118,8 +119,15 @@ bool io_write_all(const void *buf, size_t n) {
     }
     (void)buf; (void)n; return false;
 }
-Result lan_get_info(u8 out[8]) { (void)out; return IO_FAILED; }
-Result lan_get_info_ext(u8 out[20]) { (void)out; return IO_FAILED; }
+static u8 last_lan_nonce[8];
+Result lan_get_info(u8 out[8]) { memset(out, 0, 8); out[0] = 1; out[1] = 1; return 0; }
+Result lan_get_info_ext(const u8 nonce[8], u8 out[20]) {
+    memset(out, 0, 20);
+    if (nonce) memcpy(last_lan_nonce, nonce, 8);
+    out[0] = 1; out[1] = 1; out[8] = 2; out[9] = 1; out[10] = 3; out[11] = 1;
+    if (nonce) memcpy(out + 12, nonce, 8);
+    return 0;
+}
 static u64 mock_title_id;
 static u8 mock_flags = 1;
 static u8 mock_fg = 1;
@@ -606,11 +614,18 @@ static void lan_proto_and_acl_tests(void) {
     CHECK(nx_parse_cidr("192.168.1.42/24", &net, &mask) && net == 0xc0a80100u);
     CHECK(!nx_parse_cidr("192.168.0.0/15", &net, &mask));
     CHECK(!nx_parse_cidr("8.8.8.0/24", &net, &mask));
+    CHECK(!nx_parse_cidr(NULL, &net, &mask));
+    CHECK(!nx_parse_cidr(" 192.168.1.0/24", &net, &mask));
+    CHECK(!nx_parse_cidr("+192.168.1.0/24", &net, &mask));
+    CHECK(!nx_parse_cidr("-0.0.0.0/24", &net, &mask));
+    CHECK(!nx_parse_cidr("4294967488.168.1.0/24", &net, &mask));
 
     CHECK(nx_check_request_line("POST /session HTTP/1.1\r\nHost: x\r\n\r\n", "POST /session"));
     CHECK(!nx_check_request_line("POST /session evil\r\n\r\n", "POST /session"));
     CHECK(nx_check_bearer_auth("POST /session HTTP/1.1\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\n\r\n", tok, 32));
     CHECK(!nx_check_bearer_auth("POST /session HTTP/1.1\r\nAuthorization: Bearer wrong-token-0000\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\n\r\n", tok, 32));
+    CHECK(!nx_check_bearer_auth("POST /session HTTP/1.1\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\n", tok, 32));
+    CHECK(!nx_check_bearer_auth(NULL, tok, 32));
 
     // HTTP header reader: preserves pipelined bytes after \r\n\r\n, rejects NUL, enforces deadline.
     int sv[2];
@@ -663,7 +678,30 @@ static void lan_proto_and_acl_tests(void) {
     nx_cand_close(&cand);
     close(sv[0]);
 
-    // LAN ACL: /config/nx-connect/lan.ini accessible over USB (lan-setup), blocked over LAN.
+    // Invalid fd returns immediately via POLLNVAL instead of spinning until deadline.
+    int bad_fd = dup(STDIN_FILENO);
+    CHECK(bad_fd >= 0);
+    close(bad_fd);
+    t0 = nx_mono_ms();
+    CHECK(!nx_recv_http_headers(bad_fd, hdr, sizeof hdr, 1000, -1, NULL));
+    CHECK(nx_mono_ms() - t0 < 200);
+
+    // LAN_INFO v1 (len=0 -> 8 B) and v2 (len=9 [1, nonce] -> 20 B); reject len=1 and unknown version.
+    CHECK(control(LAN_INFO, 0, "", 0) == 0);
+    u32 lan_len = 0;
+    memcpy(&lan_len, reply + 20, 4);
+    CHECK(lan_len == 8);
+    CHECK(control(LAN_INFO, 0, "\x01", 1) == INVALID);
+    const char v2_bad[9] = {2, 1, 2, 3, 4, 5, 6, 7, 8};
+    CHECK(control(LAN_INFO, 0, v2_bad, 9) == INVALID);
+    const char v2_ok[9] = {1, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x08};
+    memset(last_lan_nonce, 0, sizeof last_lan_nonce);
+    CHECK(control(LAN_INFO, 0, v2_ok, 9) == 0);
+    memcpy(&lan_len, reply + 20, 4);
+    CHECK(lan_len == 20 && !memcmp(last_lan_nonce, v2_ok + 1, 8) && !memcmp(reply + 36, v2_ok + 1, 8));
+
+    // LAN ACL: /config/nx-connect/lan.ini accessible over USB (lan-setup), blocked over LAN,
+    // including parent-directory rename (MOVE /config /exposed) and root-level FAT short names.
     CHECK(control(MKDIR, 0, "/config", 7) == 0);
     CHECK(control(MKDIR, 0, "/config/nx-connect", 18) == 0);
     CHECK(send_new(PUT, "/config/nx-connect/lan.ini", false, sizeof new_data) == 0);
@@ -673,7 +711,11 @@ static void lan_proto_and_acl_tests(void) {
     CHECK(control(REMOVE, 0, "/config/nx-connect/lan.ini", 26) == PROTECTED);
     CHECK(control(REPLACE, sizeof new_data, "/config/nx-connect/lan.ini", 26) == PROTECTED);
     CHECK(control(GET, 0, "/config/NX-CON~1/lan.ini", 24) == PROTECTED);
+    CHECK(control(GET, 0, "/CONFIG~1/nx-connect/lan.ini", 28) == PROTECTED);
     CHECK(control(LIST, 0, "/config/nx-connect", 18) == PROTECTED);
+    CHECK(control(LIST, 0, "/config", 7) == IO_FAILED); // Passed LAN ACL and reached mock fsFsOpenDirectory.
+    CHECK(control(REMOVE, 0, "/config", 7) == PROTECTED);
+    CHECK(control(MOVE, 7, "/config/exposed", 15) == PROTECTED);
     mock_lan_active = false;
     CHECK(control(REMOVE, 0, "/config/nx-connect/lan.ini", 26) == 0);
 }

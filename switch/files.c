@@ -150,7 +150,9 @@ static bool lan_restricted_path(const char *path) {
     static const char *const secret_roots[] = {"/config/nx-connect"};
     static const char *const cfg_root[] = {"/config"};
     if (under(path, secret_roots, 1)) return true;
-    // Block FAT 8.3 short-name aliases under /config/ such as /config/NX-CON~1/lan.ini.
+    // Block root-level FAT short names (e.g. /CONFIG~1/...) and aliases under /config/ (e.g. /config/NX-CON~1).
+    size_t top_len = strcspn(path + 1, "/");
+    if (has_short_name_in(path + 1, top_len)) return true;
     if (under(path, cfg_root, 1) && path[7] == '/') {
         size_t seg_len = strcspn(path + 8, "/");
         if (has_short_name_in(path + 8, seg_len)) return true;
@@ -201,6 +203,9 @@ static Result manage(u8 op, u64 id, u64 split, u8 *p, u32 len, u32 *out) {
     memcpy(tx.path, path, first);
     if (op == MOVE) memcpy(tx.temp, path + first, len - first);
     if (lan_restricted_path(tx.path) || (op == MOVE && lan_restricted_path(tx.temp)))
+        return PROTECTED;
+    // Prevent renaming or removing /config over LAN, which would move /config/nx-connect outside the ACL.
+    if (lan_is_active() && (op == MOVE || op == REMOVE) && !strcasecmp(tx.path, "/config"))
         return PROTECTED;
     // A new folder destroys nothing, and a port's first install needs its own.
     if (op == MKDIR ? !replaceable(tx.path)
@@ -572,8 +577,11 @@ static Result process(u8 *p, u32 *out) {
             if (R_SUCCEEDED(rc)) *out = 8;
             return rc;
         }
-        if (len == 1 && p[32] == 1) {
-            Result rc = lan_get_info_ext(p + 24);
+        if (len == 9 && p[32] == 1) {
+            // Copy nonce out first: p + 33 overlaps with the 20-byte reply buffer at p + 24.
+            u8 nonce[8];
+            memcpy(nonce, p + 33, 8);
+            Result rc = lan_get_info_ext(nonce, p + 24);
             if (R_SUCCEEDED(rc)) *out = 20;
             return rc;
         }

@@ -5,7 +5,7 @@ use crate::{
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use std::{
     fs,
     io::{Read, Write},
@@ -385,7 +385,7 @@ impl LanLink {
                 "LAN access denied (host IP outside configured allow_cidr)",
             ));
         }
-        if !status_line.starts_with("HTTP/1.1 200") {
+        if !status_line.starts_with("HTTP/1.1 200 ") {
             return Err(format!("unexpected LAN handshake response: {status_line:?}").into());
         }
         Ok(Self { stream, addr })
@@ -442,10 +442,27 @@ impl LanLink {
     }
 }
 
-fn local_wifi_ssid_hash() -> Option<[u8; 8]> {
-    // Query the active local Wi-Fi SSID strictly in memory and hash immediately; never log the SSID.
+fn unescape_nmcli_ssid(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            } else {
+                out.push('\\');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn local_wifi_ssid() -> Option<String> {
+    // Query the active local Wi-Fi SSID strictly in memory; never log or persist it.
     #[cfg(target_os = "linux")]
-    let raw = {
+    {
         std::process::Command::new("nmcli")
             .args(["-t", "-f", "active,ssid", "dev", "wifi"])
             .output()
@@ -456,7 +473,7 @@ fn local_wifi_ssid_hash() -> Option<[u8; 8]> {
                     .lines()
                     .find_map(|l| l.strip_prefix("yes:"))
                     .filter(|s| !s.is_empty())
-                    .map(str::to_string)
+                    .map(unescape_nmcli_ssid)
             })
             .or_else(|| {
                 std::process::Command::new("iwgetid")
@@ -467,22 +484,31 @@ fn local_wifi_ssid_hash() -> Option<[u8; 8]> {
                     .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
                     .filter(|s| !s.is_empty())
             })
-    };
+    }
     #[cfg(not(target_os = "linux"))]
-    let raw: Option<String> = None;
+    {
+        None
+    }
+}
 
-    let ssid = raw?;
-    let digest = Sha256::digest(ssid.as_bytes());
+fn ssid_tag(token: &str, nonce: &[u8; 8], ssid: &str) -> [u8; 8] {
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(token.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(b"NXSSID01");
+    mac.update(nonce);
+    mac.update(ssid.as_bytes());
+    let full = mac.finalize().into_bytes();
     let mut out = [0u8; 8];
-    out.copy_from_slice(&digest[..8]);
-    Some(out)
+    out.copy_from_slice(&full[..8]);
+    out
 }
 
 fn decode_lan_info(
     body: &[u8],
     transport: &str,
     cfg: Option<LanConfig>,
-    host_ssid_hash: Option<[u8; 8]>,
+    nonce: &[u8; 8],
+    host_ssid: Option<&str>,
 ) -> HostResult<Value> {
     if body.len() != 8 && body.len() != 20 {
         return Err("invalid LAN_INFO reply".into());
@@ -499,6 +525,10 @@ fn decode_lan_info(
     let configured = cfg
         .as_ref()
         .and_then(|c| c.host.as_ref().map(|h| format!("{h}:{}", c.port)));
+    let expected_tag = cfg
+        .as_ref()
+        .zip(host_ssid)
+        .map(|(c, s)| ssid_tag(&c.token, nonce, s));
     let mut obj = json!({
         "transport": transport,
         "enabled": enabled,
@@ -526,9 +556,14 @@ fn decode_lan_info(
             obj["wifi_bars"] = json!(body[10]);
         }
         let network_match = if (body[11] & 1) != 0 {
-            match host_ssid_hash {
-                Some(h) if h[..] == body[12..20] => "same",
-                Some(_) => "different",
+            match expected_tag {
+                Some(h) => {
+                    let diff = h
+                        .iter()
+                        .zip(&body[12..20])
+                        .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+                    if diff == 0 { "same" } else { "different" }
+                }
                 None => "unknown",
             }
         } else {
@@ -543,11 +578,22 @@ fn query_lan_info(tx: &mut Transfer) -> HostResult<Value> {
     if tx.usb.status()?["lan_support"] != true {
         return Err("update NX Connect on the Switch for Wi-Fi support".into());
     }
-    let body = match tx.control(LAN_INFO, 0, &[1]) {
+    let mut req = [0u8; 9];
+    req[0] = 1;
+    getrandom::fill(&mut req[1..]).map_err(|e| format!("OS random generator failed: {e}"))?;
+    let nonce: [u8; 8] = req[1..].try_into()?;
+    let body = match tx.control(LAN_INFO, 0, &req) {
         Ok(b) if b.len() == 20 => b.to_vec(),
         _ => tx.control(LAN_INFO, 0, &[])?.to_vec(),
     };
-    decode_lan_info(&body, tx.usb.transport_name(), config().ok(), local_wifi_ssid_hash())
+    let host_ssid = local_wifi_ssid();
+    decode_lan_info(
+        &body,
+        tx.usb.transport_name(),
+        config().ok(),
+        &nonce,
+        host_ssid.as_deref(),
+    )
 }
 
 pub fn lan_status() -> HostResult<Value> {
@@ -859,14 +905,24 @@ mod tests {
     }
 
     #[test]
-    fn lan_info_v2_reports_link_state_and_privacy_safe_network_match() {
-        let secret_ssid = "MyPrivateHomeSSID-DoNotLeak";
-        let sw_hash = Sha256::digest(secret_ssid.as_bytes());
-        let other_hash = Sha256::digest(b"GuestNetwork");
-        let mut h_same = [0u8; 8];
-        let mut h_other = [0u8; 8];
-        h_same.copy_from_slice(&sw_hash[..8]);
-        h_other.copy_from_slice(&other_hash[..8]);
+    fn lan_info_v2_reports_link_state_and_keyed_nonce_ssid_match() {
+        use sha2::Digest;
+        let secret_ssid = "MyPrivateHomeSSID:5G";
+        let token = "0123456789abcdef0123456789abcdef";
+        let nonce_a = *b"\x01\x02\x03\x04\x05\x06\x07\x08";
+        let nonce_b = *b"\x08\x07\x06\x05\x04\x03\x02\x01";
+        let tag_a = ssid_tag(token, &nonce_a, secret_ssid);
+        let tag_b = ssid_tag(token, &nonce_b, secret_ssid);
+        assert_ne!(tag_a, tag_b); // Per-request nonce prevents static fingerprinting.
+        assert_ne!(tag_a, Sha256::digest(secret_ssid.as_bytes())[..8]); // Never unsalted SHA-256.
+        assert_eq!(unescape_nmcli_ssid(r"MyPrivateHomeSSID\:5G"), secret_ssid);
+
+        let mk_cfg = |tok: &str| LanConfig {
+            host: Some("192.168.1.117".into()),
+            port: 7331,
+            token: tok.into(),
+            allow_cidr: "192.168.1.0/24".into(),
+        };
 
         let mut ext = [0u8; 20];
         ext[0] = 1;
@@ -876,24 +932,42 @@ mod tests {
         ext[8] = 2; // connected
         ext[9] = 1; // wifi
         ext[10] = 3; // 3 bars
-        ext[11] = 1; // ssid hash valid
-        ext[12..20].copy_from_slice(&h_same);
+        ext[11] = 1; // keyed ssid tag valid
+        ext[12..20].copy_from_slice(&tag_a);
 
-        let same = decode_lan_info(&ext, "usb", None, Some(h_same)).unwrap();
+        let same = decode_lan_info(&ext, "usb", Some(mk_cfg(token)), &nonce_a, Some(secret_ssid)).unwrap();
         assert_eq!(same["link_state"], "connected");
         assert_eq!(same["connection_type"], "wifi");
         assert_eq!(same["wifi_bars"], 3);
         assert_eq!(same["network_match"], "same");
         assert!(!same.to_string().contains(secret_ssid));
 
-        let diff = decode_lan_info(&ext, "usb", None, Some(h_other)).unwrap();
-        assert_eq!(diff["network_match"], "different");
+        // Different SSID, wrong token, or mismatched nonce all report "different".
+        assert_eq!(
+            decode_lan_info(&ext, "usb", Some(mk_cfg(token)), &nonce_a, Some("GuestNetwork")).unwrap()["network_match"],
+            "different"
+        );
+        assert_eq!(
+            decode_lan_info(&ext, "usb", Some(mk_cfg("fedcba9876543210fedcba9876543210")), &nonce_a, Some(secret_ssid)).unwrap()["network_match"],
+            "different"
+        );
+        assert_eq!(
+            decode_lan_info(&ext, "usb", Some(mk_cfg(token)), &nonce_b, Some(secret_ssid)).unwrap()["network_match"],
+            "different"
+        );
 
-        let unk = decode_lan_info(&ext, "usb", None, None).unwrap();
-        assert_eq!(unk["network_match"], "unknown");
+        // Without local config or without local SSID, report "unknown".
+        assert_eq!(
+            decode_lan_info(&ext, "usb", None, &nonce_a, Some(secret_ssid)).unwrap()["network_match"],
+            "unknown"
+        );
+        assert_eq!(
+            decode_lan_info(&ext, "usb", Some(mk_cfg(token)), &nonce_a, None).unwrap()["network_match"],
+            "unknown"
+        );
 
         // v1 (8-byte) reply from 0.3.3..0.5.0 modules still decodes cleanly without v2 fields.
-        let v1 = decode_lan_info(&ext[..8], "usb", None, Some(h_same)).unwrap();
+        let v1 = decode_lan_info(&ext[..8], "usb", Some(mk_cfg(token)), &nonce_a, Some(secret_ssid)).unwrap();
         assert_eq!(v1["listening"], true);
         assert!(v1.get("link_state").is_none());
         assert!(v1.get("network_match").is_none());
