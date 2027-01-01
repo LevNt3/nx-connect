@@ -23,6 +23,10 @@ main() {
   if [ "$(id -u)" = 0 ] || { [ -d "$install_dir" ] && [ -w "$install_dir" ]; }; then
     sudo=
   fi
+  udev_sudo=sudo
+  if [ "$(id -u)" = 0 ] || [ -w /etc/udev/rules.d ]; then
+    udev_sudo=
+  fi
 
   if [ "${NX_UNINSTALL:-0}" = 1 ]; then
     if [ -e "$install_dir/nx-connect" ]; then
@@ -32,8 +36,8 @@ main() {
       echo "Nothing to remove at $install_dir/nx-connect."
     fi
     if [ "$install_dir" = "/usr/local/bin" ] && [ -f /etc/udev/rules.d/70-nx-connect.rules ]; then
-      $sudo rm -f /etc/udev/rules.d/70-nx-connect.rules
-      $sudo udevadm control --reload-rules 2>/dev/null || true
+      $udev_sudo rm -f /etc/udev/rules.d/70-nx-connect.rules
+      $udev_sudo udevadm control --reload-rules 2>/dev/null || true
       echo "Removed /etc/udev/rules.d/70-nx-connect.rules."
     fi
     echo "User backups (~/.local/state/nx-connect) and Wi-Fi config (~/.config/nx-connect) were left untouched."
@@ -69,8 +73,8 @@ main() {
   $sudo install -m 755 "$tmp/nx-connect" "$staged"
   $sudo mv -f "$staged" "$install_dir/nx-connect"
   if [ "$install_dir" = "/usr/local/bin" ] && [ -d /etc/udev/rules.d ] && [ -f "$tmp/70-nx-connect.rules" ]; then
-    $sudo install -m 644 "$tmp/70-nx-connect.rules" /etc/udev/rules.d/
-    $sudo udevadm control --reload-rules 2>/dev/null || true
+    $udev_sudo install -m 644 "$tmp/70-nx-connect.rules" /etc/udev/rules.d/
+    $udev_sudo udevadm control --reload-rules 2>/dev/null || true
   fi
   echo "Installed. If the Switch is already connected, replug it, then run: nx-connect status"
 }
