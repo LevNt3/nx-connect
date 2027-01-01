@@ -733,6 +733,432 @@ pub fn lan_set_host(spec: &str) -> HostResult<Value> {
     Ok(json!({"ok": true, "host": cfg.host, "port": cfg.port, "host_config": path}))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TcpProbe {
+    Unknown,
+    Ok,
+    Unreachable,
+    Timeout,
+    Refused,
+}
+
+impl TcpProbe {
+    pub fn parse(s: &str) -> HostResult<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "unknown" => Ok(Self::Unknown),
+            "ok" => Ok(Self::Ok),
+            "unreachable" | "no-route" | "no_route" => Ok(Self::Unreachable),
+            "timeout" | "timed-out" | "timed_out" => Ok(Self::Timeout),
+            "refused" => Ok(Self::Refused),
+            _ => Err(crate::NxError::usage(
+                "invalid --tcp value (expected ok, unreachable, timeout, refused, or unknown)",
+            )),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Ok => "ok",
+            Self::Unreachable => "unreachable",
+            Self::Timeout => "timeout",
+            Self::Refused => "refused",
+        }
+    }
+
+    fn failed(self) -> bool {
+        matches!(self, Self::Unreachable | Self::Timeout | Self::Refused)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiscoveryProbe {
+    Unknown,
+    Ok,
+    Timeout,
+    AuthFailed,
+    Forbidden,
+}
+
+impl DiscoveryProbe {
+    pub fn parse(s: &str) -> HostResult<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "unknown" => Ok(Self::Unknown),
+            "ok" => Ok(Self::Ok),
+            "timeout" | "timed-out" | "timed_out" => Ok(Self::Timeout),
+            "auth-failed" | "auth_failed" | "401" => Ok(Self::AuthFailed),
+            "forbidden" | "403" => Ok(Self::Forbidden),
+            _ => Err(crate::NxError::usage(
+                "invalid --discovery value (expected ok, timeout, auth-failed, forbidden, or unknown)",
+            )),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Ok => "ok",
+            Self::Timeout => "timeout",
+            Self::AuthFailed => "auth_failed",
+            Self::Forbidden => "forbidden",
+        }
+    }
+
+    fn failed(self) -> bool {
+        matches!(self, Self::Timeout | Self::AuthFailed | Self::Forbidden)
+    }
+}
+
+const MAX_DIAG_BYTES: u64 = 64 * 1024;
+
+fn read_limited_json(path: &str, label: &str) -> HostResult<Value> {
+    let mut raw = Vec::new();
+    if path == "-" {
+        std::io::stdin()
+            .take(MAX_DIAG_BYTES + 1)
+            .read_to_end(&mut raw)?;
+    } else {
+        let f = fs::File::open(path)?;
+        f.take(MAX_DIAG_BYTES + 1).read_to_end(&mut raw)?;
+    }
+    if raw.len() as u64 > MAX_DIAG_BYTES {
+        return Err(crate::NxError::usage(format!(
+            "{label} input exceeds 64 KiB limit"
+        )));
+    }
+    serde_json::from_slice(&raw)
+        .map_err(|_| crate::NxError::usage(format!("malformed JSON in {label} input")))
+}
+
+fn opt_bool(obj: &serde_json::Map<String, Value>, key: &str, label: &str) -> HostResult<Option<bool>> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        _ => Err(crate::NxError::usage(format!("{label}.{key} must be a boolean"))),
+    }
+}
+
+fn opt_enum<'a>(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+    label: &str,
+    allowed: &[&'a str],
+) -> HostResult<Option<&'a str>> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => allowed
+            .iter()
+            .copied()
+            .find(|&v| v == s.as_str())
+            .map(Some)
+            .ok_or_else(|| crate::NxError::usage(format!("invalid value for {label}.{key}"))),
+        _ => Err(crate::NxError::usage(format!("{label}.{key} must be a string"))),
+    }
+}
+
+// Pure offline classifier: consumes parsed JSON values and returns a strictly sanitized
+// JSON report (never echoes tokens, SSIDs, IPs, hostnames, title IDs, or raw log lines).
+pub fn diagnose_lan_values(
+    lan_status: &Value,
+    status: Option<&Value>,
+    tcp_probe: TcpProbe,
+    udp_discovery: DiscoveryProbe,
+) -> HostResult<Value> {
+    let lan = lan_status
+        .as_object()
+        .ok_or_else(|| crate::NxError::usage("lan-status input must be a JSON object"))?;
+    let enabled = opt_bool(lan, "enabled", "lan_status")?
+        .ok_or_else(|| crate::NxError::usage("lan_status.enabled is required"))?;
+    let listening = opt_bool(lan, "listening", "lan_status")?
+        .ok_or_else(|| crate::NxError::usage("lan_status.listening is required"))?;
+    let port = match lan.get("port") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => {
+            let p = n
+                .as_u64()
+                .and_then(|v| u16::try_from(v).ok())
+                .ok_or_else(|| crate::NxError::usage("lan_status.port must be 0..=65535"))?;
+            Some(p)
+        }
+        _ => return Err(crate::NxError::usage("lan_status.port must be an integer")),
+    };
+    let has_switch_ip = match lan.get("switch_ip") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            !t.is_empty() && t != "0.0.0.0"
+        }
+        _ => return Err(crate::NxError::usage("lan_status.switch_ip must be a string or null")),
+    };
+    let link_state = opt_enum(
+        lan,
+        "link_state",
+        "lan_status",
+        &["down", "connecting", "connected", "unknown"],
+    )?;
+    let conn_type = opt_enum(
+        lan,
+        "connection_type",
+        "lan_status",
+        &["wifi", "ethernet", "none"],
+    )?;
+    if let Some(v) = lan.get("wifi_bars")
+        && !v.is_null()
+        && !v.as_u64().is_some_and(|b| b <= 3)
+    {
+        return Err(crate::NxError::usage("lan_status.wifi_bars must be 0..=3"));
+    }
+    let network_match = opt_enum(
+        lan,
+        "network_match",
+        "lan_status",
+        &["same", "different", "unknown"],
+    )?;
+    let is_v2 = link_state.is_some() || conn_type.is_some() || network_match.is_some();
+
+    let mut lan_support = None;
+    let mut home_state = "unknown";
+    if let Some(st_val) = status {
+        let st = st_val
+            .as_object()
+            .ok_or_else(|| crate::NxError::usage("status input must be a JSON object"))?;
+        let connected = opt_bool(st, "connected", "status")?;
+        lan_support = opt_bool(st, "lan_support", "status")?;
+        let home_ready = opt_bool(st, "home_ready", "status")?;
+        let running_tid = match st.get("running_title_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            _ => return Err(crate::NxError::usage("status.running_title_id must be a string")),
+        };
+        let fg = opt_enum(
+            st,
+            "foreground",
+            "status",
+            &["home_or_system_dialog", "game", "system_message", "unknown"],
+        )?;
+        home_state = if connected == Some(false) {
+            "not_connected"
+        } else if fg == Some("system_message") {
+            "system_message"
+        } else if fg == Some("game") || running_tid.is_some_and(|t| t != "none") {
+            "game_running"
+        } else if home_ready == Some(true) && running_tid == Some("none") {
+            "idle_home_or_dialog"
+        } else if home_ready == Some(false) {
+            "not_ready"
+        } else {
+            "unknown"
+        };
+    }
+
+    let mut evidence: Vec<&'static str> = Vec::new();
+    let mut caveats: Vec<&'static str> = Vec::new();
+    let mut next_steps: Vec<&'static str> = Vec::new();
+
+    if is_v2 {
+        evidence.push("lan-status includes v2 link/network telemetry (nifm).");
+    } else {
+        evidence.push("lan-status is v1 legacy (v0.3.3-v0.5.0); real nifm link_state and network_match are unavailable.");
+    }
+    if home_state == "idle_home_or_dialog" {
+        caveats.push("home_ready=true / foreground=home_or_system_dialog cannot distinguish qlaunch-internal modals or lock screens; confirm clean HOME via USB screenshot before updates.");
+    } else if matches!(home_state, "game_running" | "system_message" | "not_ready") {
+        caveats.push("Captured status does not show idle HOME; close active games/dialogs before running unattended updates.");
+    }
+
+    let (classification, summary) = if lan_support == Some(false) {
+        evidence.push("status reports lan_support=false on the running Switch module.");
+        next_steps.push("Update the Switch sysmodule over USB to a LAN-capable build and reboot once.");
+        (
+            "lan_unsupported",
+            "The running Switch module does not support Wi-Fi LAN.",
+        )
+    } else if !enabled {
+        evidence.push("lan-status reports enabled=false.");
+        next_steps.push("Run `nx-connect lan-setup <trusted_cidr>` over USB, reboot once, and re-check `nx-connect lan-status`.");
+        (
+            "lan_disabled",
+            "Wi-Fi LAN control is disabled on the Switch (missing or disabled lan.ini).",
+        )
+    } else if matches!(link_state, Some("down" | "connecting"))
+        || !has_switch_ip
+        || (!listening && link_state != Some("connected"))
+    {
+        if link_state == Some("connecting") {
+            evidence.push("Switch nifm link_state is connecting (still associating or waiting for DHCP).");
+        } else if link_state == Some("down") {
+            evidence.push("Switch nifm link_state is down.");
+        }
+        if !has_switch_ip {
+            evidence.push("Switch has no active IPv4 address.");
+        }
+        if !listening {
+            evidence.push("Switch LAN listener is not active.");
+        }
+        next_steps.push("Wake the Switch onto HOME and confirm Wi-Fi/Ethernet is connected in System Settings -> Internet.");
+        next_steps.push("Re-run `NX_TRANSPORT=usb nx-connect lan-status` until listening=true and an IPv4 address is assigned.");
+        (
+            "disconnected",
+            "Switch network link is down, still connecting, or has no active IP address.",
+        )
+    } else if !listening && link_state == Some("connected") && has_switch_ip {
+        evidence.push("Switch link_state is connected with an IPv4 address, but listening=false.");
+        next_steps.push("Verify the Switch's current subnet is enrolled in allow_cidr (re-run `nx-connect lan-setup <subnets>` over USB if the subnet changed).");
+        next_steps.push("Restart Atmosphère once so the sysmodule reloads /config/nx-connect/lan.ini.");
+        (
+            "listener_not_running",
+            "Switch is connected to the network, but the LAN listener is not bound (often an allow_cidr mismatch or pending reboot).",
+        )
+    } else if network_match == Some("different") {
+        evidence.push("Keyed nonce SSID match reported network_match=different.");
+        caveats.push("network_match=different can indicate either different Wi-Fi networks (e.g. guest vs main SSID) or a mismatched shared token between lan.ini and lan.json.");
+        next_steps.push("Confirm both the Switch and host are connected to the same non-guest Wi-Fi network.");
+        next_steps.push("If both devices are already on the same SSID, re-run `nx-connect lan-setup` over USB and reboot once to re-sync the shared token.");
+        (
+            "different_network",
+            "Switch and host appear to be on different Wi-Fi networks (or have mismatched shared tokens).",
+        )
+    } else if tcp_probe == TcpProbe::Ok && udp_discovery.failed() {
+        evidence.push("Direct TCP probe to the Switch LAN port succeeded, proving IP reachability and an active listener.");
+        match udp_discovery {
+            DiscoveryProbe::Timeout => {
+                evidence.push("UDP discovery timed out despite TCP reachability.");
+                next_steps.push("Set the Switch IP as a unicast discovery hint with `nx-connect lan-host <switch_ip>` (bypasses broadcast filtering).");
+                next_steps.push("Check host firewall rules for incoming UDP replies on the NX Connect LAN port.");
+                next_steps.push("Confirm the host IP is inside Switch allow_cidr and that lan.json matches lan.ini (re-run `lan-setup` over USB if unsure).");
+            }
+            DiscoveryProbe::AuthFailed => {
+                evidence.push("LAN session handshake returned 401 Unauthorized.");
+                next_steps.push("Re-run `nx-connect lan-setup <subnets>` over USB and reboot once to re-sync the shared token.");
+            }
+            DiscoveryProbe::Forbidden => {
+                evidence.push("LAN session handshake returned 403 Forbidden (host IP outside Switch allow_cidr).");
+                next_steps.push("Re-run `nx-connect lan-setup <subnets>` over USB including the host's current RFC1918 subnet, then reboot once.");
+            }
+            DiscoveryProbe::Ok | DiscoveryProbe::Unknown => {}
+        }
+        (
+            "discovery_failed_after_tcp_ok",
+            "Switch is reachable over TCP, but LAN discovery or authentication failed.",
+        )
+    } else if udp_discovery == DiscoveryProbe::Ok && !tcp_probe.failed() {
+        evidence.push("LAN discovery/session check succeeded.");
+        if tcp_probe == TcpProbe::Ok {
+            evidence.push("Direct TCP probe also succeeded.");
+        }
+        next_steps.push("LAN transport is verified reachable; proceed with read-only status or hardware checks as needed.");
+        ("healthy", "Captured LAN status and probe results are healthy.")
+    } else if !is_v2 && tcp_probe != TcpProbe::Ok {
+        if tcp_probe.failed() {
+            evidence.push("Direct TCP probe failed against a legacy v1 lan-status report.");
+            caveats.push("Do not assume router/AP client isolation from reachability alone: v1 lan-status cannot rule out a down/stale Wi-Fi link or a different SSID.");
+        } else {
+            evidence.push("No TCP/discovery probe result supplied alongside legacy v1 lan-status.");
+        }
+        next_steps.push("Check the Switch's active Wi-Fi connection and SSID in System Settings -> Internet.");
+        next_steps.push("Update the Switch module over USB to v2 lan-status (or run a read-only TCP reachability probe from the host) before changing router settings.");
+        (
+            "legacy_unknown_link",
+            "Legacy v1 lan-status reports listening=true, but real Wi-Fi link state and network match are unknown.",
+        )
+    } else if tcp_probe.failed() {
+        evidence.push("Switch reports v2 link_state=connected and listening=true, yet the direct TCP probe failed.");
+        if network_match == Some("unknown") {
+            caveats.push("network_match is unknown (e.g. wired host, non-Linux host, or no local token), so Switch and host could still be on different SSIDs or VLANs.");
+        }
+        caveats.push("TCP reachability failure alone does not prove AP/client isolation; host VPN/firewall/routing, VLAN/guest-network separation, or Switch Wi-Fi sleep can produce the same symptom.");
+        next_steps.push("Confirm Switch and host are on the same non-guest network/VLAN and check host VPN, firewall, and IPv4 route to the Switch's subnet.");
+        next_steps.push("Test TCP reachability from a second device on the same LAN to separate host-local routing/firewall issues from network-level blocking.");
+        next_steps.push("Only check router guest-network or wireless client-isolation settings after confirming both devices share the same SSID/subnet and pass host-local checks.");
+        (
+            "unreachable_despite_listener",
+            "Switch reports a live connected link and active LAN listener, but direct TCP from the host failed.",
+        )
+    } else {
+        if tcp_probe == TcpProbe::Ok {
+            evidence.push("Direct TCP probe succeeded; UDP discovery/session result was not supplied.");
+            next_steps.push("Run `NX_TRANSPORT=lan nx-connect status` to verify UDP discovery and Bearer authentication.");
+        } else {
+            evidence.push("Switch reports v2 link_state=connected and listening=true; no host probe result was supplied.");
+            next_steps.push("Verify direct TCP reachability to the Switch LAN port, then run `NX_TRANSPORT=lan nx-connect status` before any module update.");
+        }
+        (
+            "ready_for_probe",
+            "Switch-side v2 lan-status looks healthy, but host-to-Switch reachability/discovery has not been checked yet.",
+        )
+    };
+
+    Ok(json!({
+        "classification": classification,
+        "summary": summary,
+        "observed": {
+            "lan_info_version": if is_v2 { "v2" } else { "v1_legacy" },
+            "lan_enabled": enabled,
+            "listening": listening,
+            "link_state": link_state.unwrap_or("unknown"),
+            "connection_type": conn_type.unwrap_or("unknown"),
+            "network_match": network_match.unwrap_or("unknown"),
+            "has_switch_ip": has_switch_ip,
+            "port": port,
+            "tcp_probe": tcp_probe.as_str(),
+            "udp_discovery": udp_discovery.as_str(),
+            "home_state": home_state,
+        },
+        "evidence": evidence,
+        "caveats": caveats,
+        "next_steps": next_steps,
+    }))
+}
+
+pub fn lan_diagnose(
+    lan_status_path: Option<&str>,
+    status_path: Option<&str>,
+    bundle_path: Option<&str>,
+    tcp_override: Option<TcpProbe>,
+    discovery_override: Option<DiscoveryProbe>,
+) -> HostResult<Value> {
+    if let Some(bpath) = bundle_path {
+        let bundle = read_limited_json(bpath, "bundle")?;
+        let obj = bundle
+            .as_object()
+            .ok_or_else(|| crate::NxError::usage("bundle input must be a JSON object"))?;
+        let lan_val = obj
+            .get("lan_status")
+            .ok_or_else(|| crate::NxError::usage("bundle.lan_status is required"))?;
+        let st_val = obj.get("status").filter(|v| !v.is_null());
+        let tcp = match tcp_override {
+            Some(v) => v,
+            None => match obj.get("tcp_probe") {
+                None | Some(Value::Null) => TcpProbe::Unknown,
+                Some(Value::String(s)) => TcpProbe::parse(s)?,
+                _ => return Err(crate::NxError::usage("bundle.tcp_probe must be a string")),
+            },
+        };
+        let disc = match discovery_override {
+            Some(v) => v,
+            None => match obj.get("udp_discovery") {
+                None | Some(Value::Null) => DiscoveryProbe::Unknown,
+                Some(Value::String(s)) => DiscoveryProbe::parse(s)?,
+                _ => return Err(crate::NxError::usage("bundle.udp_discovery must be a string")),
+            },
+        };
+        return diagnose_lan_values(lan_val, st_val, tcp, disc);
+    }
+    let lpath = lan_status_path
+        .ok_or_else(|| crate::NxError::usage("lan-diagnose requires --lan-status FILE or --bundle FILE"))?;
+    let lan_val = read_limited_json(lpath, "lan-status")?;
+    let st_val = match status_path {
+        Some(p) => Some(read_limited_json(p, "status")?),
+        None => None,
+    };
+    diagnose_lan_values(
+        &lan_val,
+        st_val.as_ref(),
+        tcp_override.unwrap_or(TcpProbe::Unknown),
+        discovery_override.unwrap_or(DiscoveryProbe::Unknown),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1146,5 +1572,112 @@ mod tests {
         let drop_err = drop_res.unwrap_err();
         assert_eq!(drop_calls, 1);
         assert_eq!(crate::classify_error(&*drop_err), crate::ExitKind::Disconnected);
+    }
+
+    #[test]
+    fn lan_diagnose_classifies_v050_and_v2_fixtures_without_leaking_secrets() {
+        let v050_status = json!({
+            "connected": true, "transport": "usb", "lan_support": true,
+            "home_ready": true, "running_title_id": "none",
+            "foreground": "home_or_system_dialog"
+        });
+        let v050_lan = json!({
+            "transport": "usb", "enabled": true, "listening": true, "port": 7331,
+            "switch_ip": "192.168.77.88", "host_configured": "192.168.77.88:7331",
+            "trusted_subnets": ["192.168.77.0/24"],
+            "token": "SUPER-SECRET-TOKEN-9999",
+            "ssid": "SecretHomeSSID",
+            "raw_log": "Authorization: Bearer LEAKME"
+        });
+
+        // 1. v0.5.0 legacy + unreachable TCP -> legacy_unknown_link (never leaks secrets/IP/SSID).
+        let r_leg = diagnose_lan_values(&v050_lan, Some(&v050_status), TcpProbe::Unreachable, DiscoveryProbe::Unknown).unwrap();
+        assert_eq!(r_leg["classification"], "legacy_unknown_link");
+        assert_eq!(r_leg["observed"]["lan_info_version"], "v1_legacy");
+        assert_eq!(r_leg["observed"]["home_state"], "idle_home_or_dialog");
+        let dump = r_leg.to_string();
+        for secret in ["SUPER-SECRET-TOKEN-9999", "SecretHomeSSID", "192.168.77.88", "LEAKME"] {
+            assert!(!dump.contains(secret), "leaked {secret} in diagnose output: {dump}");
+        }
+
+        // 2. v2 disconnected (down & connecting) + listener_not_running + lan_disabled + lan_unsupported.
+        let v2_down = json!({
+            "enabled": true, "listening": false, "port": 7331, "switch_ip": null,
+            "link_state": "down", "connection_type": "none", "network_match": "unknown"
+        });
+        assert_eq!(diagnose_lan_values(&v2_down, None, TcpProbe::Unknown, DiscoveryProbe::Unknown).unwrap()["classification"], "disconnected");
+
+        let v2_conn = json!({
+            "enabled": true, "listening": false, "port": 7331, "switch_ip": null,
+            "link_state": "connecting", "connection_type": "wifi", "network_match": "unknown"
+        });
+        assert_eq!(diagnose_lan_values(&v2_conn, None, TcpProbe::Unknown, DiscoveryProbe::Unknown).unwrap()["classification"], "disconnected");
+
+        let v2_nobind = json!({
+            "enabled": true, "listening": false, "port": 7331, "switch_ip": "192.168.1.50",
+            "link_state": "connected", "connection_type": "wifi", "network_match": "same"
+        });
+        assert_eq!(diagnose_lan_values(&v2_nobind, None, TcpProbe::Unknown, DiscoveryProbe::Unknown).unwrap()["classification"], "listener_not_running");
+
+        let v2_off = json!({"enabled": false, "listening": false, "port": 7331, "switch_ip": null});
+        assert_eq!(diagnose_lan_values(&v2_off, None, TcpProbe::Unknown, DiscoveryProbe::Unknown).unwrap()["classification"], "lan_disabled");
+
+        let st_old = json!({"connected": true, "lan_support": false});
+        assert_eq!(diagnose_lan_values(&v2_off, Some(&st_old), TcpProbe::Unknown, DiscoveryProbe::Unknown).unwrap()["classification"], "lan_unsupported");
+
+        // 3. v2 different_network.
+        let v2_diff = json!({
+            "enabled": true, "listening": true, "port": 7331, "switch_ip": "192.168.1.50",
+            "link_state": "connected", "connection_type": "wifi", "wifi_bars": 3, "network_match": "different"
+        });
+        assert_eq!(diagnose_lan_values(&v2_diff, Some(&v050_status), TcpProbe::Unreachable, DiscoveryProbe::Unknown).unwrap()["classification"], "different_network");
+
+        // 4. v2 unreachable_despite_listener: must NOT claim AP isolation is proven from reachability alone.
+        let v2_ok = json!({
+            "enabled": true, "listening": true, "port": 7331, "switch_ip": "192.168.1.50",
+            "link_state": "connected", "connection_type": "wifi", "wifi_bars": 3, "network_match": "same"
+        });
+        let r_unreach = diagnose_lan_values(&v2_ok, Some(&v050_status), TcpProbe::Unreachable, DiscoveryProbe::Unknown).unwrap();
+        assert_eq!(r_unreach["classification"], "unreachable_despite_listener");
+        let caveats_txt = r_unreach["caveats"].to_string().to_lowercase();
+        assert!(caveats_txt.contains("does not prove ap/client isolation"));
+
+        // 5. discovery_failed_after_tcp_ok (timeout, 401, 403) + healthy + ready_for_probe.
+        for d in [DiscoveryProbe::Timeout, DiscoveryProbe::AuthFailed, DiscoveryProbe::Forbidden] {
+            let r_disc = diagnose_lan_values(&v2_ok, Some(&v050_status), TcpProbe::Ok, d).unwrap();
+            assert_eq!(r_disc["classification"], "discovery_failed_after_tcp_ok");
+        }
+        assert_eq!(diagnose_lan_values(&v2_ok, Some(&v050_status), TcpProbe::Ok, DiscoveryProbe::Ok).unwrap()["classification"], "healthy");
+        assert_eq!(diagnose_lan_values(&v2_ok, Some(&v050_status), TcpProbe::Unknown, DiscoveryProbe::Unknown).unwrap()["classification"], "ready_for_probe");
+
+        // 6. Malformed inputs return ExitKind::Usage (exit 2) without echoing raw data.
+        for bad in [
+            json!("not-an-object"),
+            json!({"enabled": true}),
+            json!({"enabled": "yes", "listening": true}),
+            json!({"enabled": true, "listening": true, "port": "7331"}),
+            json!({"enabled": true, "listening": true, "switch_ip": 12345}),
+            json!({"enabled": true, "listening": true, "link_state": "bogus"}),
+            json!({"enabled": true, "listening": true, "wifi_bars": 9}),
+            json!({"enabled": true, "listening": true, "network_match": "maybe"}),
+        ] {
+            let err = diagnose_lan_values(&bad, None, TcpProbe::Unknown, DiscoveryProbe::Unknown).unwrap_err();
+            assert_eq!(crate::classify_error(&*err), crate::ExitKind::Usage);
+        }
+        let bad_st = json!({"connected": "yes"});
+        let err = diagnose_lan_values(&v2_ok, Some(&bad_st), TcpProbe::Unknown, DiscoveryProbe::Unknown).unwrap_err();
+        assert_eq!(crate::classify_error(&*err), crate::ExitKind::Usage);
+
+        // 7. Oversized / malformed JSON files rejected with ExitKind::Usage (no raw content echoed).
+        let mut f_bad = NamedTempFile::new().unwrap();
+        f_bad.write_all(b"{SECRET_RAW_LINE_DO_NOT_ECHO").unwrap();
+        let err = lan_diagnose(Some(f_bad.path().to_str().unwrap()), None, None, None, None).unwrap_err();
+        assert_eq!(crate::classify_error(&*err), crate::ExitKind::Usage);
+        assert!(!err.to_string().contains("SECRET_RAW_LINE_DO_NOT_ECHO"));
+
+        let mut f_big = NamedTempFile::new().unwrap();
+        f_big.write_all(&vec![b' '; 70_000]).unwrap();
+        let err = lan_diagnose(Some(f_big.path().to_str().unwrap()), None, None, None, None).unwrap_err();
+        assert_eq!(crate::classify_error(&*err), crate::ExitKind::Usage);
     }
 }

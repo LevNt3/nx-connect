@@ -940,6 +940,10 @@ Restarting and updating
 
 Wi-Fi (experimental)
   lan-status                               show the Wi-Fi settings
+  lan-diagnose --lan-status FILE [--status FILE] [--tcp STATE] [--discovery STATE]
+                                           offline diagnosis from captured JSON (never contacts Switch)
+  lan-diagnose --bundle FILE [--tcp STATE] [--discovery STATE]
+                                           offline diagnosis from a combined JSON fixture
   lan-setup CIDR[,CIDR...] [PORT] [IP]     set up Wi-Fi over USB
   lan-host IP[:PORT]                       set the Switch address by hand
 
@@ -1073,6 +1077,100 @@ fn parse_unlock_args(args: &[String]) -> HostResult<(bool, Option<Duration>)> {
     Ok((wait, timeout))
 }
 
+fn parse_lan_diagnose_args(
+    args: &[String],
+) -> HostResult<(
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<lan::TcpProbe>,
+    Option<lan::DiscoveryProbe>,
+)> {
+    let mut lan_status = None;
+    let mut status = None;
+    let mut bundle = None;
+    let mut tcp = None;
+    let mut discovery = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--lan-status" => {
+                if lan_status.is_some() {
+                    return Err(NxError::usage("duplicate --lan-status"));
+                }
+                i += 1;
+                lan_status = Some(
+                    args.get(i)
+                        .ok_or_else(|| NxError::usage("missing path for --lan-status"))?
+                        .clone(),
+                );
+            }
+            "--status" => {
+                if status.is_some() {
+                    return Err(NxError::usage("duplicate --status"));
+                }
+                i += 1;
+                status = Some(
+                    args.get(i)
+                        .ok_or_else(|| NxError::usage("missing path for --status"))?
+                        .clone(),
+                );
+            }
+            "--bundle" => {
+                if bundle.is_some() {
+                    return Err(NxError::usage("duplicate --bundle"));
+                }
+                i += 1;
+                bundle = Some(
+                    args.get(i)
+                        .ok_or_else(|| NxError::usage("missing path for --bundle"))?
+                        .clone(),
+                );
+            }
+            "--tcp" => {
+                if tcp.is_some() {
+                    return Err(NxError::usage("duplicate --tcp"));
+                }
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| NxError::usage("missing state for --tcp"))?;
+                tcp = Some(lan::TcpProbe::parse(v)?);
+            }
+            "--discovery" => {
+                if discovery.is_some() {
+                    return Err(NxError::usage("duplicate --discovery"));
+                }
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| NxError::usage("missing state for --discovery"))?;
+                discovery = Some(lan::DiscoveryProbe::parse(v)?);
+            }
+            other => {
+                return Err(NxError::usage(format!(
+                    "unknown option for lan-diagnose: {other}"
+                )));
+            }
+        }
+        i += 1;
+    }
+    if bundle.is_some() && (lan_status.is_some() || status.is_some()) {
+        return Err(NxError::usage(
+            "use either --bundle or --lan-status/--status, not both",
+        ));
+    }
+    if bundle.is_none() && lan_status.is_none() {
+        return Err(NxError::usage(
+            "lan-diagnose requires --lan-status FILE or --bundle FILE",
+        ));
+    }
+    if lan_status.as_deref() == Some("-") && status.as_deref() == Some("-") {
+        return Err(NxError::usage("cannot read both --lan-status and --status from stdin"));
+    }
+    Ok((lan_status, status, bundle, tcp, discovery))
+}
+
 async fn run() -> HostResult<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
@@ -1128,6 +1226,17 @@ async fn run() -> HostResult<()> {
         }
         [cmd] if cmd == "titles" => println!("{}", with_cmd_context("titles", None, install::list_titles())?),
         [cmd] if cmd == "lan-status" => println!("{}", with_cmd_context("lan-status", None, lan::lan_status())?),
+        [cmd, rest @ ..] if cmd == "lan-diagnose" => {
+            let (lan_p, st_p, bun_p, tcp, disc) = parse_lan_diagnose_args(rest)?;
+            println!(
+                "{}",
+                with_cmd_context(
+                    "lan-diagnose",
+                    None,
+                    lan::lan_diagnose(lan_p.as_deref(), st_p.as_deref(), bun_p.as_deref(), tcp, disc),
+                )?
+            )
+        }
         [cmd, cidr] if cmd == "lan-setup" => {
             println!("{}", with_cmd_context("lan-setup", Some(cidr), lan::lan_setup(cidr, 7331, None))?)
         }

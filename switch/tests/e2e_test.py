@@ -550,6 +550,65 @@ def run_all(nx_bin: Path, server_bin: Path):
             assert st["listening"] is False and st["switch_ip"] is None and st["link_state"] == "down"
         ok("lan-status compatibility (cap=4 exit 5, v0.3.3..v0.5.0 v1 fallback, v2 wifi/ethernet/down)")
 
+        # 20. Offline lan-diagnose CLI (synthetic v0.5.0 & v2 fixtures, malformed inputs, zero secret leakage, no network)
+        diag_dir = work / "diag"
+        diag_dir.mkdir()
+        v050_lan_f = diag_dir / "v050-lan.json"
+        v050_st_f = diag_dir / "v050-status.json"
+        v050_lan_f.write_text(json.dumps({
+            "transport": "usb", "enabled": True, "listening": True, "port": 7331,
+            "switch_ip": "192.168.99.42", "token": "DO-NOT-LEAK-TOK", "ssid": "DO-NOT-LEAK-SSID",
+        }))
+        v050_st_f.write_text(json.dumps({
+            "connected": True, "lan_support": True, "home_ready": True,
+            "running_title_id": "none", "foreground": "home_or_system_dialog",
+        }))
+        offline_env = {"HOME": str(fake_home), "PATH": os.environ.get("PATH", "")}
+        r_d1 = subprocess.run(
+            [str(nx_bin), "lan-diagnose", "--lan-status", str(v050_lan_f), "--status", str(v050_st_f), "--tcp", "unreachable"],
+            env=offline_env, capture_output=True, text=True, timeout=10,
+        )
+        assert r_d1.returncode == 0, r_d1.stderr
+        d1 = json.loads(r_d1.stdout)
+        assert d1["classification"] == "legacy_unknown_link"
+        for leak in ("DO-NOT-LEAK-TOK", "DO-NOT-LEAK-SSID", "192.168.99.42"):
+            assert leak not in r_d1.stdout and leak not in r_d1.stderr
+
+        bundle_f = diag_dir / "bundle-v2.json"
+        bundle_f.write_text(json.dumps({
+            "lan_status": {
+                "enabled": True, "listening": True, "port": 7331, "switch_ip": "192.168.1.117",
+                "link_state": "connected", "connection_type": "wifi", "wifi_bars": 3, "network_match": "same",
+            },
+            "status": {"connected": True, "lan_support": True, "home_ready": True, "running_title_id": "none"},
+            "tcp_probe": "ok",
+            "udp_discovery": "timeout",
+        }))
+        r_d2 = subprocess.run(
+            [str(nx_bin), "lan-diagnose", "--bundle", str(bundle_f)],
+            env=offline_env, capture_output=True, text=True, timeout=10,
+        )
+        assert r_d2.returncode == 0, r_d2.stderr
+        assert json.loads(r_d2.stdout)["classification"] == "discovery_failed_after_tcp_ok"
+
+        # CLI --tcp overrides bundle tcp_probe
+        r_d3 = subprocess.run(
+            [str(nx_bin), "lan-diagnose", "--bundle", str(bundle_f), "--tcp", "unreachable", "--discovery", "unknown"],
+            env=offline_env, capture_output=True, text=True, timeout=10,
+        )
+        assert r_d3.returncode == 0, r_d3.stderr
+        assert json.loads(r_d3.stdout)["classification"] == "unreachable_despite_listener"
+
+        # Malformed JSON -> exit 2 (Usage), no raw content leaked
+        bad_f = diag_dir / "bad.json"
+        bad_f.write_text("{RAW_SECRET_SNIPPET")
+        r_bad = subprocess.run(
+            [str(nx_bin), "lan-diagnose", "--lan-status", str(bad_f)],
+            env=offline_env, capture_output=True, text=True, timeout=10,
+        )
+        assert r_bad.returncode == 2 and "RAW_SECRET_SNIPPET" not in r_bad.stderr
+        ok("offline lan-diagnose CLI (v0.5.0/v2 fixtures, bundle override, malformed exit 2, zero secret leaks)")
+
         print(f"\nALL {passed} END-TO-END SUITES PASSED")
     finally:
         shutil.rmtree(work, ignore_errors=True)

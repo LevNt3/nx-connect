@@ -220,6 +220,12 @@ nx-connect lan-status
 Connect both devices to the same enrolled Wi-Fi network. Unplug USB and run `nx-connect status`. Look for `"transport":"lan"`. The CLI and MCP rediscover the console on each connection. Finish transfers before switching networks. Interrupted transfers do not resume.
 
 - **Link status (`lan-status`):** reports `enabled`, `listening`, `port`, `switch_ip`, and (on updated modules) real `nifm` `link_state` (`"down"`, `"connecting"`, `"connected"`), `connection_type` (`"wifi"`, `"ethernet"`, `"none"`), `wifi_bars` (`0`–`3` when on Wi-Fi), and `network_match` (`"same"`, `"different"`, `"unknown"`). `network_match` uses a per-request 8-byte nonce and `HMAC-SHA256` keyed by the shared LAN token, never transmitting the raw SSID or an unsalted hash (and omitting the tag when LAN is disabled). Against `v0.3.3`–`v0.5.0` modules, `lan-status` degrades cleanly to the v1 fields.
+- **Offline diagnosis (`lan-diagnose`):** read-only local analysis of captured `lan-status` (and optional `status`) JSON plus observed probe results — never contacts USB or the network, and never echoes tokens, SSIDs, IP addresses, or raw logs in its output.
+  ```sh
+  nx-connect lan-diagnose --lan-status lan-status.json --status status.json --tcp unreachable
+  nx-connect lan-diagnose --bundle capture.json --tcp ok --discovery timeout
+  ```
+  `--tcp` accepts `ok|unreachable|timeout|refused|unknown`; `--discovery` accepts `ok|timeout|auth-failed|forbidden|unknown`. Classifications distinguish `lan_unsupported`, `lan_disabled`, `disconnected`, `listener_not_running`, `different_network`, `legacy_unknown_link`, `unreachable_despite_listener`, `discovery_failed_after_tcp_ok`, `ready_for_probe`, and `healthy`.
 - **Discovery** uses UDP on the same port as TCP control (default 7331). The host checks a fresh HMAC-SHA256 response tied to the Switch IP before sending the bearer token. If broadcasts are blocked, use `nx-connect lan-host 192.168.1.42` with the current Switch IP as a direct discovery hint. Both devices must be able to communicate.
 - **Trust** is based on subnet, not Wi-Fi name. Unrelated networks can use the same subnet. Discovery does not encrypt the HTTP session. Use private networks you trust and never forward the port.
 - **Overrides** include `NX_TRANSPORT=usb` and `NX_TRANSPORT=lan`. Setting both `NX_LAN_HOST` and `NX_LAN_TOKEN` bypasses discovery and sends the token directly to that address. Use this only with a verified address.
