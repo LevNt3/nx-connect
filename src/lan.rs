@@ -518,6 +518,7 @@ fn decode_lan_info(
     body: &[u8],
     transport: &str,
     cfg: Option<LanConfig>,
+    token_override: Option<&str>,
     nonce: &[u8; 8],
     host_ssid: Option<&str>,
 ) -> HostResult<Value> {
@@ -536,10 +537,13 @@ fn decode_lan_info(
     let configured = cfg
         .as_ref()
         .and_then(|c| c.host.as_ref().map(|h| format!("{h}:{}", c.port)));
-    let expected_tag = cfg
+    let auth_token = cfg
         .as_ref()
+        .map(|c| c.token.as_str())
+        .or(token_override.filter(|t| valid_token(t)));
+    let expected_tag = auth_token
         .zip(host_ssid)
-        .map(|(c, s)| ssid_tag(&c.token, nonce, s));
+        .map(|(tok, s)| ssid_tag(tok, nonce, s));
     let mut obj = json!({
         "transport": transport,
         "enabled": enabled,
@@ -585,9 +589,16 @@ fn decode_lan_info(
     Ok(obj)
 }
 
-fn query_lan_info(tx: &mut Transfer) -> HostResult<Value> {
+fn query_lan_info_with(
+    tx: &mut Transfer,
+    cfg: Option<LanConfig>,
+    token_override: Option<&str>,
+    host_ssid: Option<&str>,
+) -> HostResult<Value> {
     if tx.usb.status()?["lan_support"] != true {
-        return Err("update NX Connect on the Switch for Wi-Fi support".into());
+        return Err(crate::NxError::refused(
+            "update NX Connect on the Switch for Wi-Fi support",
+        ));
     }
     let mut req = [0u8; 9];
     req[0] = 1;
@@ -595,14 +606,27 @@ fn query_lan_info(tx: &mut Transfer) -> HostResult<Value> {
     let nonce: [u8; 8] = req[1..].try_into()?;
     let body = match tx.control(LAN_INFO, 0, &req) {
         Ok(b) if b.len() == 20 => b.to_vec(),
+        // Never retry a dropped/timed-out link with v1; only degrade on older-module rejections.
+        Err(e) if crate::classify_error(&*e) == crate::ExitKind::Disconnected => return Err(e),
         _ => tx.control(LAN_INFO, 0, &[])?.to_vec(),
     };
-    let host_ssid = local_wifi_ssid();
     decode_lan_info(
         &body,
         tx.usb.transport_name(),
-        config().ok(),
+        cfg,
+        token_override,
         &nonce,
+        host_ssid,
+    )
+}
+
+fn query_lan_info(tx: &mut Transfer) -> HostResult<Value> {
+    let env_token = std::env::var("NX_LAN_TOKEN").ok();
+    let host_ssid = local_wifi_ssid();
+    query_lan_info_with(
+        tx,
+        config().ok(),
+        env_token.as_deref(),
         host_ssid.as_deref(),
     )
 }
@@ -638,10 +662,14 @@ pub fn lan_setup(cidr: &str, port: u16, host_ip: Option<&str>) -> HostResult<Val
 
     let mut tx = Transfer::open(true)?;
     if tx.usb.transport_name() != "usb" {
-        return Err("run lan-setup while connected over USB".into());
+        return Err(crate::NxError::refused(
+            "run lan-setup while connected over USB",
+        ));
     }
     if tx.usb.status()?["lan_discovery"] != true {
-        return Err("update the Switch module over USB before configuring discovery".into());
+        return Err(crate::NxError::refused(
+            "update the Switch module over USB before configuring discovery",
+        ));
     }
     let info = query_lan_info(&mut tx)?;
     let switch_ip = host_override.or_else(|| info["switch_ip"].as_str().map(str::to_string));
@@ -947,41 +975,176 @@ mod tests {
         ext[11] = 1; // keyed ssid tag valid
         ext[12..20].copy_from_slice(&tag_a);
 
-        let same = decode_lan_info(&ext, "usb", Some(mk_cfg(token)), &nonce_a, Some(secret_ssid)).unwrap();
+        let same = decode_lan_info(&ext, "usb", Some(mk_cfg(token)), None, &nonce_a, Some(secret_ssid)).unwrap();
         assert_eq!(same["link_state"], "connected");
         assert_eq!(same["connection_type"], "wifi");
         assert_eq!(same["wifi_bars"], 3);
         assert_eq!(same["network_match"], "same");
         assert!(!same.to_string().contains(secret_ssid));
 
+        // NX_LAN_TOKEN override matches even without lan.json on disk.
+        let env_same = decode_lan_info(&ext, "lan", None, Some(token), &nonce_a, Some(secret_ssid)).unwrap();
+        assert_eq!(env_same["network_match"], "same");
+        assert!(env_same["host_configured"].is_null());
+
         // Different SSID, wrong token, or mismatched nonce all report "different".
         assert_eq!(
-            decode_lan_info(&ext, "usb", Some(mk_cfg(token)), &nonce_a, Some("GuestNetwork")).unwrap()["network_match"],
+            decode_lan_info(&ext, "usb", Some(mk_cfg(token)), None, &nonce_a, Some("GuestNetwork")).unwrap()["network_match"],
             "different"
         );
         assert_eq!(
-            decode_lan_info(&ext, "usb", Some(mk_cfg("fedcba9876543210fedcba9876543210")), &nonce_a, Some(secret_ssid)).unwrap()["network_match"],
+            decode_lan_info(&ext, "usb", Some(mk_cfg("fedcba9876543210fedcba9876543210")), None, &nonce_a, Some(secret_ssid)).unwrap()["network_match"],
             "different"
         );
         assert_eq!(
-            decode_lan_info(&ext, "usb", Some(mk_cfg(token)), &nonce_b, Some(secret_ssid)).unwrap()["network_match"],
+            decode_lan_info(&ext, "usb", Some(mk_cfg(token)), None, &nonce_b, Some(secret_ssid)).unwrap()["network_match"],
             "different"
         );
 
-        // Without local config or without local SSID, report "unknown".
+        // Without local config/token or without local SSID, report "unknown".
         assert_eq!(
-            decode_lan_info(&ext, "usb", None, &nonce_a, Some(secret_ssid)).unwrap()["network_match"],
+            decode_lan_info(&ext, "usb", None, None, &nonce_a, Some(secret_ssid)).unwrap()["network_match"],
             "unknown"
         );
         assert_eq!(
-            decode_lan_info(&ext, "usb", Some(mk_cfg(token)), &nonce_a, None).unwrap()["network_match"],
+            decode_lan_info(&ext, "usb", Some(mk_cfg(token)), None, &nonce_a, None).unwrap()["network_match"],
             "unknown"
         );
 
         // v1 (8-byte) reply from 0.3.3..0.5.0 modules still decodes cleanly without v2 fields.
-        let v1 = decode_lan_info(&ext[..8], "usb", Some(mk_cfg(token)), &nonce_a, Some(secret_ssid)).unwrap();
+        let v1 = decode_lan_info(&ext[..8], "usb", Some(mk_cfg(token)), None, &nonce_a, Some(secret_ssid)).unwrap();
         assert_eq!(v1["listening"], true);
         assert!(v1.get("link_state").is_none());
         assert!(v1.get("network_match").is_none());
+
+        // v1 disabled + zero IP fixture.
+        let v1_off = [0u8, 0, 0xa3, 0x1c, 0, 0, 0, 0];
+        let off = decode_lan_info(&v1_off, "usb", None, None, &nonce_a, None).unwrap();
+        assert_eq!(off["enabled"], false);
+        assert_eq!(off["listening"], false);
+        assert_eq!(off["port"], 7331);
+        assert!(off["switch_ip"].is_null());
+
+        // v2 Ethernet (bars=255 omitted, ssid_flags=0 -> unknown), connecting, down, and future enum bytes.
+        let mut eth = ext;
+        eth[9] = 2;
+        eth[10] = 255;
+        eth[11] = 0;
+        let eth_j = decode_lan_info(&eth, "usb", Some(mk_cfg(token)), None, &nonce_a, Some(secret_ssid)).unwrap();
+        assert_eq!(eth_j["connection_type"], "ethernet");
+        assert!(eth_j.get("wifi_bars").is_none());
+        assert_eq!(eth_j["network_match"], "unknown");
+
+        let mut down = [0u8; 20];
+        down[0] = 1;
+        down[2..4].copy_from_slice(&7331u16.to_le_bytes());
+        down[10] = 255;
+        let down_j = decode_lan_info(&down, "usb", None, None, &nonce_a, None).unwrap();
+        assert_eq!(down_j["listening"], false);
+        assert!(down_j["switch_ip"].is_null());
+        assert_eq!(down_j["link_state"], "down");
+        assert_eq!(down_j["connection_type"], "none");
+
+        let mut future = down;
+        future[8] = 99;
+        future[9] = 99;
+        let future_j = decode_lan_info(&future, "usb", None, None, &nonce_a, None).unwrap();
+        assert_eq!(future_j["link_state"], "unknown");
+        assert_eq!(future_j["connection_type"], "none");
+
+        // Malformed lengths are rejected cleanly.
+        for bad_len in [0usize, 7, 9, 19, 21] {
+            let bad = vec![0u8; bad_len];
+            assert!(decode_lan_info(&bad, "usb", None, None, &nonce_a, None).is_err());
+        }
+    }
+
+    #[test]
+    fn query_lan_info_handles_v1_fallback_cap_refusal_and_disconnect_without_retry() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+        let run_mock = |cap: u8, mode: &'static str| -> (HostResult<Value>, usize) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let token = "query-lan-info-test-token-012345";
+            let lan_info_calls = Arc::new(AtomicUsize::new(0));
+            let calls_srv = lan_info_calls.clone();
+
+            let srv = std::thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut hdr = Vec::new();
+                let mut b = [0u8; 1];
+                while !hdr.ends_with(b"\r\n\r\n") {
+                    if s.read_exact(&mut b).is_err() { return; }
+                    hdr.push(b[0]);
+                }
+                s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").unwrap();
+                loop {
+                    let mut lbuf = [0u8; 4];
+                    if s.read_exact(&mut lbuf).is_err() { break; }
+                    let flen = u32::from_le_bytes(lbuf) as usize;
+                    let mut req = vec![0u8; flen];
+                    if s.read_exact(&mut req).is_err() { break; }
+                    if flen == 16 && &req[..8] == b"NXSTAT01" {
+                        let mut rep = [0u8; 24];
+                        rep[..16].copy_from_slice(&req[..16]);
+                        rep[16..24].copy_from_slice(&[3, 23, 6, 0, 90, 2, 1, cap]);
+                        s.write_all(&24u32.to_le_bytes()).unwrap();
+                        s.write_all(&rep).unwrap();
+                    } else if flen >= 32 && &req[..8] == b"NXFILE03" && req[28] == LAN_INFO {
+                        calls_srv.fetch_add(1, Ordering::SeqCst);
+                        let req_len = u32::from_le_bytes(req[24..28].try_into().unwrap());
+                        if mode == "drop_v2" {
+                            drop(s);
+                            return;
+                        }
+                        if mode == "v1_only" && req_len != 0 {
+                            let mut rep = [0u8; 24];
+                            rep[..16].copy_from_slice(&req[..16]);
+                            rep[16..20].copy_from_slice(&0xff000001u32.to_le_bytes());
+                            s.write_all(&24u32.to_le_bytes()).unwrap();
+                            s.write_all(&rep).unwrap();
+                        } else {
+                            let mut rep = [0u8; 32];
+                            rep[..16].copy_from_slice(&req[..16]);
+                            rep[20..24].copy_from_slice(&8u32.to_le_bytes());
+                            rep[24] = 1;
+                            rep[25] = 1;
+                            rep[26..28].copy_from_slice(&7331u16.to_le_bytes());
+                            rep[28..32].copy_from_slice(&[192, 168, 1, 117]);
+                            s.write_all(&32u32.to_le_bytes()).unwrap();
+                            s.write_all(&rep).unwrap();
+                        }
+                    }
+                }
+            });
+
+            let link = LanLink::connect(Ipv4Addr::LOCALHOST, port, token).unwrap();
+            let mut tx = Transfer::from_usb(crate::Usb::Lan(link), false).unwrap();
+            let res = query_lan_info_with(&mut tx, None, Some(token), Some("HomeNet"));
+            drop(tx);
+            srv.join().unwrap();
+            (res, lan_info_calls.load(Ordering::SeqCst))
+        };
+
+        // 1. Older v0.3.3..v0.5.0 module (v1_only): rejects len=9 with INVALID, host falls back to len=0 -> 8 B.
+        let (v1_res, v1_calls) = run_mock(10, "v1_only");
+        let v1_json = v1_res.unwrap();
+        assert_eq!(v1_calls, 2);
+        assert_eq!(v1_json["listening"], true);
+        assert_eq!(v1_json["switch_ip"], "192.168.1.117");
+        assert!(v1_json.get("link_state").is_none());
+
+        // 2. Module without lan_support (cap=4): refuses cleanly with ExitKind::Refused (exit 5) and 0 LAN_INFO calls.
+        let (cap4_res, cap4_calls) = run_mock(4, "v1_only");
+        let cap4_err = cap4_res.unwrap_err();
+        assert_eq!(cap4_calls, 0);
+        assert_eq!(crate::classify_error(&*cap4_err), crate::ExitKind::Refused);
+
+        // 3. Disconnect on v2 request: fails immediately with ExitKind::Disconnected (exit 3), no v1 retry!
+        let (drop_res, drop_calls) = run_mock(12, "drop_v2");
+        let drop_err = drop_res.unwrap_err();
+        assert_eq!(drop_calls, 1);
+        assert_eq!(crate::classify_error(&*drop_err), crate::ExitKind::Disconnected);
     }
 }

@@ -124,6 +124,9 @@ static u64 g_title_id = 0;
 static u8 g_fg_override = 255;
 static u8 g_hbl = 0;
 static int g_unreadable_sensors = 0;
+static int g_lan_v1_only = 0;
+static int g_lan_down = 0;
+static int g_lan_ethernet = 0;
 static int g_home_ready_after = 0;
 static int g_drop_status_once = 0;
 static int g_status_calls = 0;
@@ -341,15 +344,34 @@ bool io_read_exact(void *buf, size_t len) {
     return true;
 }
 
-Result lan_get_info(u8 out[8]) { memset(out, 0, 8); out[0] = 1; out[1] = 1; return 0; }
-Result lan_get_info_ext(const u8 nonce[8], u8 out[20]) {
-    (void)nonce;
-    memset(out, 0, 20);
-    out[0] = 1; out[1] = 1;
+Result lan_get_info(u8 out[8]) {
+    memset(out, 0, 8);
+    out[0] = 1;
+    out[1] = g_lan_down ? 0 : 1;
     u16 port = 7331;
     memcpy(out + 2, &port, 2);
+    if (!g_lan_down) { out[4] = 127; out[5] = 0; out[6] = 0; out[7] = 1; }
+    return 0;
+}
+Result lan_get_info_ext(const u8 nonce[8], u8 out[20]) {
+    (void)nonce;
+    if (g_lan_v1_only) return 0xff000001u;
+    memset(out, 0, 20);
+    out[0] = 1;
+    u16 port = 7331;
+    memcpy(out + 2, &port, 2);
+    if (g_lan_down) {
+        out[1] = 0;
+        out[8] = 0;
+        out[9] = 0;
+        out[10] = 255;
+        return 0;
+    }
+    out[1] = 1;
     out[4] = 127; out[5] = 0; out[6] = 0; out[7] = 1;
-    out[8] = 2; out[9] = 1; out[10] = 3;
+    out[8] = 2;
+    out[9] = g_lan_ethernet ? 2 : 1;
+    out[10] = g_lan_ethernet ? 255 : 3;
     return 0;
 }
 void dev_runtime_info(u64 *title_id, u8 *flags) {
@@ -643,6 +665,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--foreground") && i + 1 < argc) g_fg_override = (u8)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--hbl")) g_hbl = 1;
         else if (!strcmp(argv[i], "--unreadable-sensors")) g_unreadable_sensors = 1;
+        else if (!strcmp(argv[i], "--lan-v1-only")) g_lan_v1_only = 1;
+        else if (!strcmp(argv[i], "--lan-down")) g_lan_down = 1;
+        else if (!strcmp(argv[i], "--lan-ethernet")) g_lan_ethernet = 1;
         else if (!strcmp(argv[i], "--home-ready-after") && i + 1 < argc) g_home_ready_after = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--drop-status-at") && i + 1 < argc) g_drop_status_once = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--hide-non-ascii")) g_hide_non_ascii = 1;
