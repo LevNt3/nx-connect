@@ -167,7 +167,17 @@ fn discover_on_socket(
                 {
                     break;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    // Windows Winsock delivers ICMP Port Unreachable from a stale unicast hint
+                    // as WSAECONNRESET (ConnectionReset) on the next recv_from; keep listening
+                    // for the broadcast/other target's reply.
+                    continue;
+                }
                 Err(e) => return Err(e.into()),
             }
         }
@@ -442,6 +452,7 @@ impl LanLink {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn unescape_nmcli_ssid(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
@@ -846,8 +857,9 @@ mod tests {
         assert_eq!(found1, Ipv4Addr::new(127, 0, 0, 1));
         t1.join().unwrap();
 
-        // 2. Address change: stale hint 127.0.0.1 is silent, Switch moved to 127.0.0.2.
-        let srv2 = UdpSocket::bind("127.0.0.2:0").unwrap();
+        // 2. Stale hint fallback: targets[0] (127.0.0.2, unbound) is unreachable/refused
+        // (triggers WSAECONNRESET on Windows), while targets[1] (127.0.0.1) answers.
+        let srv2 = UdpSocket::bind("127.0.0.1:0").unwrap();
         let port2 = srv2.local_addr().unwrap().port();
         srv2.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         let t2 = std::thread::spawn(move || {
@@ -856,7 +868,7 @@ mod tests {
             assert_eq!(n, 24);
             let mut mac = Hmac::<Sha256>::new_from_slice(token.as_bytes()).unwrap();
             mac.update(&buf[..24]);
-            mac.update(&Ipv4Addr::new(127, 0, 0, 2).octets());
+            mac.update(&Ipv4Addr::new(127, 0, 0, 1).octets());
             srv2.send_to(&mac.finalize().into_bytes(), peer).unwrap();
         });
         let cli2 = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -864,12 +876,12 @@ mod tests {
             &cli2,
             token,
             port2,
-            &[Ipv4Addr::new(127, 0, 0, 1), Ipv4Addr::new(127, 0, 0, 2)],
+            &[Ipv4Addr::new(127, 0, 0, 2), Ipv4Addr::new(127, 0, 0, 1)],
             |ip| ip.is_loopback(),
             &[200, 200],
         )
         .unwrap();
-        assert_eq!(found2, Ipv4Addr::new(127, 0, 0, 2));
+        assert_eq!(found2, Ipv4Addr::new(127, 0, 0, 1));
         t2.join().unwrap();
     }
 
