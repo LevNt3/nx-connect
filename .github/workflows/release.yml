@@ -61,6 +61,12 @@ jobs:
       - run: make -C switch test
       - run: cargo test --locked
       - run: cargo build --release --locked
+      - name: Offline E2E, mock hardware scripts, and installer lifecycle
+        run: |
+          NX_BIN="$PWD/target/release/nx-connect" make -C switch e2e
+          python3 packaging/test-hw-verify.py
+          python3 packaging/test-hw-lan-verify.py
+          packaging/test-install-lifecycle.sh "$PWD/target/release/nx-connect"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: host-linux

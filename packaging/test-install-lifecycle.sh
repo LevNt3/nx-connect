@@ -64,7 +64,17 @@ cp "$TMP/dist2/$ZIP" "$TMP/nosums/$ZIP"
 PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
 python3 -m http.server "$PORT" --bind 127.0.0.1 -d "$TMP" >/dev/null 2>&1 &
 SERVER_PID=$!
-sleep 0.4
+python3 - "$PORT" <<'PY'
+import socket, sys, time
+port = int(sys.argv[1])
+for _ in range(100):
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.1):
+            sys.exit(0)
+    except OSError:
+        time.sleep(0.05)
+sys.exit("local http.server did not start in time")
+PY
 
 echo "==> 1. Clean-state install (verifies SHA256SUMS)"
 NX_INSTALL_DIR="$TMP/prefix" NX_RELEASE_URL="http://127.0.0.1:$PORT/dist1" sh "$REPO_ROOT/install.sh"
