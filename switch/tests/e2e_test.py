@@ -430,6 +430,23 @@ def run_all(nx_bin: Path, server_bin: Path):
                 mcp.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
                 mcp.stdin.flush()
 
+                # v1.0 MCP stability contract: verify exact tools/list surface and confirm
+                # destructive close / reboot --force are NEVER exposed in MCP.
+                r_list = rpc({"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}})
+                tools = {t["name"]: t for t in r_list["result"]["tools"]}
+                expected_tools = {
+                    "boot_entries", "controller_detach", "controller_input", "device_build",
+                    "device_reboot", "device_status", "device_unlock", "device_update",
+                    "file_delete", "file_download", "file_hash", "file_list", "file_mkdir",
+                    "file_move", "file_replace", "file_replace_set", "file_upload",
+                    "game_install", "lan_status", "screenshot", "title_list",
+                }
+                assert set(tools.keys()) == expected_tools, f"MCP tool drift: {sorted(tools.keys())}"
+                for name in tools:
+                    assert "close" not in name, f"destructive close must stay CLI-only: {name}"
+                reboot_props = tools["device_reboot"].get("inputSchema", {}).get("properties", {})
+                assert "force" not in reboot_props, f"reboot --force must stay CLI-only: {reboot_props}"
+
                 # device_status returns protocol 11 fields
                 r_st = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
                             "params": {"name": "device_status", "arguments": {}}})
@@ -550,30 +567,55 @@ def run_all(nx_bin: Path, server_bin: Path):
             assert st["listening"] is False and st["switch_ip"] is None and st["link_state"] == "down"
         ok("lan-status compatibility (cap=4 exit 5, v0.3.3..v0.5.0 v1 fallback, v2 wifi/ethernet/down)")
 
-        # 20. Offline lan-diagnose CLI (synthetic v0.5.0 & v2 fixtures, malformed inputs, zero secret leakage, no network)
+        # 20. Offline lan-diagnose CLI (Jan 1 reconstruction from real CLI captures, successful legacy Wi-Fi,
+        # mixed/partial evidence, v2 fixtures, malformed inputs, zero secret leakage, no live probes)
         diag_dir = work / "diag"
         diag_dir.mkdir()
-        v050_lan_f = diag_dir / "v050-lan.json"
-        v050_st_f = diag_dir / "v050-status.json"
-        v050_lan_f.write_text(json.dumps({
-            "transport": "usb", "enabled": True, "listening": True, "port": 7331,
-            "switch_ip": "192.168.99.42", "token": "DO-NOT-LEAK-TOK", "ssid": "DO-NOT-LEAK-SSID",
-        }))
-        v050_st_f.write_text(json.dumps({
-            "connected": True, "lan_support": True, "home_ready": True,
-            "running_title_id": "none", "foreground": "home_or_system_dialog",
-        }))
         offline_env = {"HOME": str(fake_home), "PATH": os.environ.get("PATH", "")}
-        r_d1 = subprocess.run(
-            [str(nx_bin), "lan-diagnose", "--lan-status", str(v050_lan_f), "--status", str(v050_st_f), "--tcp", "unreachable"],
+
+        # Capture real CLI output shapes directly from e2e_server emulating v0.5.0 (cap=12, v1 lan-status).
+        with run_server(server_bin, sd8, ["--cap", "12", "--lan-v1-only"]) as srv:
+            real_st = cli(nx_bin, srv.port, ["status"], base_env)
+            real_lan = cli(nx_bin, srv.port, ["lan-status"], base_env)
+            assert real_st.returncode == 0 and real_lan.returncode == 0
+        v050_st_f = diag_dir / "v050-status.json"
+        v050_lan_f = diag_dir / "v050-lan.json"
+        v050_st_f.write_text(real_st.stdout)
+        # Inject synthetic sensitive fields into a copy to prove non-leakage alongside real CLI output shape.
+        lan_with_secrets = json.loads(real_lan.stdout)
+        lan_with_secrets["switch_ip"] = "192.168.99.42"
+        lan_with_secrets["token"] = "DO-NOT-LEAK-TOK"
+        lan_with_secrets["ssid"] = "DO-NOT-LEAK-SSID"
+        v050_lan_f.write_text(json.dumps(lan_with_secrets))
+
+        # 20a. Sanitized Jan 1 failure reconstruction (documented older-module example verbatim!)
+        r_jan1 = subprocess.run(
+            [str(nx_bin), "lan-diagnose", "--lan-status", str(v050_lan_f), "--status", str(v050_st_f),
+             "--tcp", "no-route", "--discovery", "timeout"],
             env=offline_env, capture_output=True, text=True, timeout=10,
         )
-        assert r_d1.returncode == 0, r_d1.stderr
-        d1 = json.loads(r_d1.stdout)
-        assert d1["classification"] == "legacy_unknown_link"
+        assert r_jan1.returncode == 0, r_jan1.stderr
+        d_jan1 = json.loads(r_jan1.stdout)
+        assert d_jan1["classification"] == "legacy_unknown_link"
+        assert d_jan1["observed"]["lan_info_version"] == "v1_legacy"
+        assert d_jan1["observed"]["tcp_probe"] == "unreachable"
+        assert d_jan1["observed"]["udp_discovery"] == "timeout"
+        assert "does not" in " ".join(d_jan1["caveats"]).lower() or "do not assume" in " ".join(d_jan1["caveats"]).lower()
         for leak in ("DO-NOT-LEAK-TOK", "DO-NOT-LEAK-SSID", "192.168.99.42"):
-            assert leak not in r_d1.stdout and leak not in r_d1.stderr
+            assert leak not in r_jan1.stdout and leak not in r_jan1.stderr
 
+        # 20b. Successful legacy v0.5.0 Wi-Fi case -> healthy + legacy v1 caveat
+        r_leg_ok = subprocess.run(
+            [str(nx_bin), "lan-diagnose", "--lan-status", str(v050_lan_f), "--status", str(v050_st_f),
+             "--tcp", "ok", "--discovery", "ok"],
+            env=offline_env, capture_output=True, text=True, timeout=10,
+        )
+        assert r_leg_ok.returncode == 0, r_leg_ok.stderr
+        d_leg_ok = json.loads(r_leg_ok.stdout)
+        assert d_leg_ok["classification"] == "healthy"
+        assert any("legacy v1" in c for c in d_leg_ok["caveats"])
+
+        # 20c. Combined v2 bundle + mixed/partial evidence checks
         bundle_f = diag_dir / "bundle-v2.json"
         bundle_f.write_text(json.dumps({
             "lan_status": {
@@ -588,16 +630,27 @@ def run_all(nx_bin: Path, server_bin: Path):
             [str(nx_bin), "lan-diagnose", "--bundle", str(bundle_f)],
             env=offline_env, capture_output=True, text=True, timeout=10,
         )
-        assert r_d2.returncode == 0, r_d2.stderr
-        assert json.loads(r_d2.stdout)["classification"] == "discovery_failed_after_tcp_ok"
+        assert r_d2.returncode == 0 and json.loads(r_d2.stdout)["classification"] == "discovery_failed_after_tcp_ok"
 
-        # CLI --tcp overrides bundle tcp_probe
         r_d3 = subprocess.run(
             [str(nx_bin), "lan-diagnose", "--bundle", str(bundle_f), "--tcp", "unreachable", "--discovery", "unknown"],
             env=offline_env, capture_output=True, text=True, timeout=10,
         )
-        assert r_d3.returncode == 0, r_d3.stderr
-        assert json.loads(r_d3.stdout)["classification"] == "unreachable_despite_listener"
+        assert r_d3.returncode == 0 and json.loads(r_d3.stdout)["classification"] == "unreachable_despite_listener"
+
+        # Contradictory probes (TCP unreachable + discovery ok) -> inconsistent_evidence
+        r_inc = subprocess.run(
+            [str(nx_bin), "lan-diagnose", "--bundle", str(bundle_f), "--tcp", "unreachable", "--discovery", "ok"],
+            env=offline_env, capture_output=True, text=True, timeout=10,
+        )
+        assert r_inc.returncode == 0 and json.loads(r_inc.stdout)["classification"] == "inconsistent_evidence"
+
+        # Discovery timeout without TCP probe on v2 -> discovery_failed_tcp_untested
+        r_untested = subprocess.run(
+            [str(nx_bin), "lan-diagnose", "--bundle", str(bundle_f), "--tcp", "unknown", "--discovery", "timeout"],
+            env=offline_env, capture_output=True, text=True, timeout=10,
+        )
+        assert r_untested.returncode == 0 and json.loads(r_untested.stdout)["classification"] == "discovery_failed_tcp_untested"
 
         # Malformed JSON -> exit 2 (Usage), no raw content leaked
         bad_f = diag_dir / "bad.json"
@@ -607,7 +660,7 @@ def run_all(nx_bin: Path, server_bin: Path):
             env=offline_env, capture_output=True, text=True, timeout=10,
         )
         assert r_bad.returncode == 2 and "RAW_SECRET_SNIPPET" not in r_bad.stderr
-        ok("offline lan-diagnose CLI (v0.5.0/v2 fixtures, bundle override, malformed exit 2, zero secret leaks)")
+        ok("offline lan-diagnose CLI (Jan 1 reconstruction, legacy success, mixed evidence, malformed exit 2, zero leaks)")
 
         print(f"\nALL {passed} END-TO-END SUITES PASSED")
     finally:
