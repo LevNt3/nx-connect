@@ -108,6 +108,7 @@ jobs:
         run: |
           mkdir try
           (cd dist-macos && zip -q ../try/nx-connect-macos.zip nx-connect)
+          (cd try && shasum -a 256 nx-connect-macos.zip > SHA256SUMS)
           packaging/try-install.sh try
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
