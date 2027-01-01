@@ -93,6 +93,25 @@ def main():
             fail("no verified Switch on a trusted subnet", 3)
         if transport == "lan" and st.get("lan_dead"):
             fail("LAN connection closed unexpectedly", 3)
+        if st.get("v050_baseline_status") and transport == "usb" and st["reboots"] == 0:
+            # Exact v0.5.0 USB status JSON shape from v0.5.0 src/main.rs + src/files.rs on V2 FW 23.6.0.
+            print(json.dumps({
+                "connected": True, "transport": "usb", "address": "usb:001:004",
+                "os": "Atmosphère", "product_model_id": 3, "firmware": "23.6.0",
+                "battery_percent": 92, "file_transfer": True, "transfer_version": 2,
+                "file_management": True, "development": True, "controller": True,
+                "install": True, "boot_select": True, "lan_support": True,
+                "unlock_request": True, "boot_unlock": True, "lan_discovery": True,
+                "file_replace": True, "title_pages": True, "file_hash": True,
+                "sys_info": True, "replace_set": True, "app_control": True,
+                "extended_status": True, "home_ready": True,
+                "foreground": "home_or_system_dialog",
+                "sd_free_bytes": 25834356736, "sd_total_bytes": 96519323648,
+                "running_title_id": "none", "charging": True, "charger_type": "usb",
+                "cpu_mhz": 1020.0, "gpu_mhz": 307.2, "mem_mhz": 1331.2,
+                "soc_temp_c": 35.1, "pcb_temp_c": 33.4,
+            }))
+            return
         obj = {
             "connected": True,
             "transport": transport,
@@ -670,10 +689,24 @@ def main():
           r["rc"] == 0 and r["state"]["reboots"] == 0,
           f"rc={r['rc']} stderr={r['stderr']!r}")
 
+    # 14e. Protocol 12 foreground=unknown refuses with exit 5 before mutation
+    r = run_scenario("fg-unknown", {"foreground": "unknown"}, start_server=True)
+    check("14e. foreground=unknown refuses with exit 5 and 0 updates/reboots",
+          r["rc"] == 5 and r["state"]["updates"] == 0 and r["state"]["reboots"] == 0 and "unknown" in r["stderr"],
+          f"rc={r['rc']} updates={r['state']['updates']} stderr={r['stderr']!r}")
+
+    # 15. Exact installed v0.5.0 baseline (v0.5.0 USB status + v1 lan-status) permits Run 1 update cleanly
+    r = run_scenario("v050-baseline", {"v050_baseline_status": True, "legacy_v1_lan_status": True},
+                     start_server=True, with_update=True, with_old_bin=True)
+    check("15. exact installed v0.5.0 baseline status + v1 lan-status permits Run 1 cleanly",
+          r["rc"] == 0 and r["state"]["reboots"] == 1 and r["backup_exists"] and r["backup_sha"] == r["old_sha"]
+          and "confirm no qlaunch modal/lock screen via screenshot" in r["stdout"],
+          f"rc={r['rc']} stdout={r['stdout'][-300:]!r} stderr={r['stderr']!r}")
+
     if failures:
         print(f"\nFAILED: {len(failures)} scenario(s) failed")
         sys.exit(1)
-    print("\nALL 20 HW-LAN-VERIFY OFFLINE SCENARIOS PASSED")
+    print("\nALL 22 HW-LAN-VERIFY OFFLINE SCENARIOS PASSED")
 
 
 if __name__ == "__main__":

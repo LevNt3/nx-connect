@@ -3,6 +3,9 @@
 #
 # Never prints or modifies /config/nx-connect/lan.ini or ~/.config/nx-connect/lan.json.
 # Requires existing Wi-Fi LAN setup (run `nx-connect lan-setup ...` over USB beforehand).
+# Operator/agent preflight: `foreground=home_or_system_dialog` and `home_ready=true` cannot
+# distinguish `qlaunch`-internal error modals or the lock screen from clean HOME; verify a
+# fresh USB `screenshot` visually before running with `--update`.
 # Sleep/wake recovery requires pressing POWER manually and is intentionally NOT run here.
 #
 # Usage:
@@ -169,6 +172,7 @@ if [ -n "$FG_USB" ] && [ "$FG_USB" != "home_or_system_dialog" ]; then
   echo "FAIL: refusing to run while foreground=$FG_USB (expected home_or_system_dialog)" >&2
   exit 5
 fi
+echo "    idle HOME gate OK (home_ready=true, foreground=${FG_USB:-protocol-11}; confirm no qlaunch modal/lock screen via screenshot)"
 BAT=$(printf '%s' "$ST_USB" | json_get battery_percent)
 [ -n "$BAT" ] && [ "$BAT" -ge 20 ] || { echo "FAIL: battery too low ($BAT%)" >&2; exit 5; }
 OLD_BUILD_JSON=$(run_usb build-id)
