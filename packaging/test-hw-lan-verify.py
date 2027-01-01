@@ -67,7 +67,13 @@ def main():
     args = sys.argv[1:]
     transport = os.environ.get("NX_TRANSPORT", "usb")
     st = load_state()
-    st["calls"].append({"transport": transport, "old": IS_OLD, "args": args})
+    st["calls"].append({
+        "transport": transport,
+        "old": IS_OLD,
+        "args": args,
+        "nx_limit_rate": os.environ.get("NX_LIMIT_RATE"),
+        "nx_allow_dir": os.environ.get("NX_ALLOW_DIR"),
+    })
     save_state(st)
 
     if args == ["--version"]:
@@ -87,15 +93,18 @@ def main():
             fail("no verified Switch on a trusted subnet", 3)
         if transport == "lan" and st.get("lan_dead"):
             fail("LAN connection closed unexpectedly", 3)
-        print(json.dumps({
+        obj = {
             "connected": True,
             "transport": transport,
             "address": f"{st['switch_ip']}:{st['switch_port']}" if transport == "lan" else "usb:fake",
             "battery_percent": st.get("battery_percent", 90),
             "running_title_id": st.get("running_title_id", "none"),
             "home_ready": st.get("home_ready", True),
-            "foreground": "home_or_system_dialog",
-        }))
+            "foreground": st.get("foreground", "home_or_system_dialog"),
+        }
+        for k in st.get("omit_status_keys", []):
+            obj.pop(k, None)
+        print(json.dumps(obj))
         return
 
     if cmd == "build-id":
@@ -188,7 +197,14 @@ def main():
 
     if cmd == "mkdir":
         p = sd_path(args[1])
+        if st.get("collide_mkdir"):
+            p.mkdir(parents=True, exist_ok=True)
+            (p / "preexisting-keep.txt").write_bytes(b"KEEP-DIR-FILE")
+            fail("directory already exists", 5)
         p.mkdir(parents=True, exist_ok=False)
+        if st.get("precreate_in_sd_dir"):
+            for fname, content in st["precreate_in_sd_dir"].items():
+                (p / fname).write_bytes(content.encode())
         print(json.dumps({"ok": True}))
         return
 
@@ -225,6 +241,8 @@ def main():
                 save_state(st)
                 fail("LAN connection closed during write", 3)
         dst = sd_path(remote_p)
+        if dst.exists():
+            fail("destination already exists", 5)
         dst.parent.mkdir(parents=True, exist_ok=True)
         data = local_f.read_bytes()
         dst.write_bytes(data)
@@ -382,7 +400,15 @@ def get_closed_port() -> int:
     return port
 
 
-def run_scenario(name: str, overrides: dict, start_server: bool = True, rollback_on_fail: bool = True, with_old_bin: bool = False):
+def run_scenario(
+    name: str,
+    overrides: dict,
+    start_server: bool = True,
+    rollback_on_fail: bool = True,
+    with_old_bin: bool = False,
+    with_update: bool = True,
+    extra_env: dict | None = None,
+):
     work = Path(tempfile.mkdtemp(prefix=f"nx-hwlan-test-{name}-"))
     srv = MockLanSwitch(TEST_TOKEN) if start_server else None
     try:
@@ -433,25 +459,33 @@ def run_scenario(name: str, overrides: dict, start_server: bool = True, rollback
         old_bin.write_text(f"#!/bin/sh\nexport NX_FAKE_OLD=1\nexec '{fake_bin}' \"$@\"\n")
         old_bin.chmod(old_bin.stat().st_mode | stat.S_IXUSR)
 
-        cmd = [str(SCRIPT), "--bin", str(fake_bin), "--update", str(update_nsp)]
+        cmd = [str(SCRIPT), "--bin", str(fake_bin)]
+        if with_update:
+            cmd.extend(["--update", str(update_nsp)])
         if rollback_on_fail:
             cmd.append("--rollback-on-fail")
         if with_old_bin:
             cmd.extend(["--old-bin", str(old_bin)])
 
         env = os.environ.copy()
+        env.pop("NX_ALLOW_DIR", None)
+        env.pop("NX_LIMIT_RATE", None)
         env["HOME"] = str(fake_home)
         env["NX_FAKE_STATE"] = str(state_path)
         env["NX_FAKE_SD"] = str(sd)
-        # Deliberately poison caller env to verify hw-lan-verify.sh isolates itself.
-        env["NX_ALLOW_DIR"] = "/switch/unrelated"
-        env["NX_LIMIT_RATE"] = "1K"
+        if extra_env:
+            env.update(extra_env)
 
         res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60)
         final_state = json.loads(state_path.read_text())
         backup_file = fake_home / ".local/state/nx-connect/backups" / f"{old_sha}.nsp"
         sd_nsp_sha = hashlib.sha256((nsp_dir / "exefs.nsp").read_bytes()).hexdigest()
         leftover_dirs = list((sd / "switch").iterdir())
+        preserved_files = {}
+        for d in leftover_dirs:
+            if d.is_dir():
+                for f in d.iterdir():
+                    preserved_files[f.name] = f.read_bytes()
         return {
             "rc": res.returncode,
             "stdout": res.stdout,
@@ -466,6 +500,7 @@ def run_scenario(name: str, overrides: dict, start_server: bool = True, rollback
             "backup_path": str(backup_file),
             "sd_nsp_sha": sd_nsp_sha,
             "leftover_dirs": [p.name for p in leftover_dirs],
+            "preserved_files": preserved_files,
         }
     finally:
         if srv:
@@ -569,10 +604,76 @@ def main():
           r["rc"] == 0 and r["state"]["reboots"] == 1 and "link=legacy network_match=legacy" in r["stdout"],
           f"rc={r['rc']} stdout={r['stdout'][-300:]!r} stderr={r['stderr']!r}")
 
+    # 11. Caller NX_LIMIT_RATE & compatible NX_ALLOW_DIR=/switch (without --update) are preserved on every CLI call
+    r = run_scenario("env-preserve", {}, start_server=True, with_update=False,
+                     extra_env={"NX_ALLOW_DIR": "/switch", "NX_LIMIT_RATE": "512K"})
+    check("11. compatible NX_ALLOW_DIR=/switch and NX_LIMIT_RATE preserved on every CLI call",
+          r["rc"] == 0 and r["state"]["reboots"] == 0
+          and all(c["nx_allow_dir"] == "/switch" and c["nx_limit_rate"] == "512K" for c in r["state"]["calls"]),
+          f"rc={r['rc']} calls={r['state']['calls'][:3]} stderr={r['stderr']!r}")
+
+    # 12a. Incompatible NX_ALLOW_DIR=/switch/peak-nx stops cleanly with exit 5 before touching Switch
+    r = run_scenario("allow-dir-conflict", {}, start_server=True, with_update=False,
+                     extra_env={"NX_ALLOW_DIR": "/switch/peak-nx"})
+    check("12a. incompatible NX_ALLOW_DIR refuses with exit 5 and 0 CLI calls",
+          r["rc"] == 5 and len(r["state"]["calls"]) == 0 and "NX_ALLOW_DIR" in r["stderr"],
+          f"rc={r['rc']} calls={len(r['state']['calls'])} stderr={r['stderr']!r}")
+
+    # 12b. NX_ALLOW_DIR=/switch with --update refuses with exit 5 (will not override caller restriction)
+    r = run_scenario("allow-dir-update", {}, start_server=True, with_update=True,
+                     extra_env={"NX_ALLOW_DIR": "/switch"})
+    check("12b. NX_ALLOW_DIR with --update refuses with exit 5 and 0 updates/reboots",
+          r["rc"] == 5 and len(r["state"]["calls"]) == 0 and r["state"]["updates"] == 0 and r["state"]["reboots"] == 0,
+          f"rc={r['rc']} calls={len(r['state']['calls'])} stderr={r['stderr']!r}")
+
+    # 13a. Cleanup never deletes pre-existing directory/files on mkdir collision (exit 5)
+    r = run_scenario("collide-mkdir", {"collide_mkdir": True}, start_server=True, with_update=False)
+    check("13a. mkdir collision (exit 5) preserves pre-existing directory and file",
+          r["rc"] == 5 and r["preserved_files"].get("preexisting-keep.txt") == b"KEEP-DIR-FILE",
+          f"rc={r['rc']} preserved={r['preserved_files']} stderr={r['stderr']!r}")
+
+    # 13b. Cleanup never deletes pre-existing file on push name collision (exit 5)
+    r = run_scenario("collide-push", {"precreate_in_sd_dir": {"lan_64.bin": "KEEP-PUSH-COLLISION"}},
+                     start_server=True, with_update=False)
+    check("13b. push collision (exit 5) preserves pre-existing file untouched",
+          r["rc"] == 5 and r["preserved_files"].get("lan_64.bin") == b"KEEP-PUSH-COLLISION",
+          f"rc={r['rc']} preserved={r['preserved_files']} stderr={r['stderr']!r}")
+
+    # 13c. Cleanup never deletes pre-existing backup on replace-set backup collision (exit 5)
+    r = run_scenario("collide-rs", {"precreate_in_sd_dir": {"a.bak": "KEEP-BAK-COLLISION"}},
+                     start_server=True, with_update=False)
+    check("13c. replace-set backup collision (exit 5) preserves pre-existing backup untouched",
+          r["rc"] == 5 and r["preserved_files"].get("a.bak") == b"KEEP-BAK-COLLISION",
+          f"rc={r['rc']} preserved={r['preserved_files']} stderr={r['stderr']!r}")
+
+    # 14a. Legacy status missing home_ready refuses before any mutation (exit 5)
+    r = run_scenario("missing-home-ready", {"omit_status_keys": ["home_ready"]}, start_server=True)
+    check("14a. absent home_ready refuses with exit 5 and 0 updates/reboots",
+          r["rc"] == 5 and r["state"]["updates"] == 0 and r["state"]["reboots"] == 0 and "home_ready" in r["stderr"],
+          f"rc={r['rc']} updates={r['state']['updates']} stderr={r['stderr']!r}")
+
+    # 14b. Legacy status missing running_title_id refuses before any mutation (exit 5)
+    r = run_scenario("missing-tid", {"omit_status_keys": ["running_title_id"]}, start_server=True)
+    check("14b. absent running_title_id refuses with exit 5 and 0 updates/reboots",
+          r["rc"] == 5 and r["state"]["updates"] == 0 and r["state"]["reboots"] == 0,
+          f"rc={r['rc']} updates={r['state']['updates']} stderr={r['stderr']!r}")
+
+    # 14c. Protocol 12 foreground=system_message (even with home_ready=true) refuses with exit 5
+    r = run_scenario("fg-sysmsg", {"foreground": "system_message"}, start_server=True)
+    check("14c. foreground=system_message refuses with exit 5 and 0 updates/reboots",
+          r["rc"] == 5 and r["state"]["updates"] == 0 and r["state"]["reboots"] == 0 and "system_message" in r["stderr"],
+          f"rc={r['rc']} updates={r['state']['updates']} stderr={r['stderr']!r}")
+
+    # 14d. Protocol 11 (home_ready=true, running_title_id=none, foreground absent) passes preflight
+    r = run_scenario("proto11-idle", {"omit_status_keys": ["foreground"]}, start_server=True, with_update=False)
+    check("14d. protocol 11 positive idle HOME (no foreground field) passes",
+          r["rc"] == 0 and r["state"]["reboots"] == 0,
+          f"rc={r['rc']} stderr={r['stderr']!r}")
+
     if failures:
         print(f"\nFAILED: {len(failures)} scenario(s) failed")
         sys.exit(1)
-    print("\nALL 12 HW-LAN-VERIFY OFFLINE SCENARIOS PASSED")
+    print("\nALL 20 HW-LAN-VERIFY OFFLINE SCENARIOS PASSED")
 
 
 if __name__ == "__main__":

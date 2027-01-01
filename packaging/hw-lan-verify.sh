@@ -39,8 +39,6 @@ fi
 LAN_JSON="${HOME}/.config/nx-connect/lan.json"
 [ -f "$LAN_JSON" ] || { echo "FAIL: $LAN_JSON not found; run lan-setup over USB first (this script will not modify credentials)" >&2; exit 5; }
 
-unset NX_ALLOW_DIR NX_LIMIT_RATE
-
 TMP=$(mktemp -d -t nx-hw-lan-XXXXXX)
 SD_DIR="/switch/nx-lancheck-$(date -u +%Y%m%d%H%M%S)-$$"
 CREATED_DIR=0
@@ -50,6 +48,21 @@ UPDATED=0
 REBOOTED_TO_NEW=0
 REBOOTS=0
 START_TS=$(date +%s)
+
+# Preserve caller NX_ALLOW_DIR and NX_LIMIT_RATE; fail closed if NX_ALLOW_DIR conflicts with this run.
+if [ -n "${NX_ALLOW_DIR:-}" ]; then
+  allow_norm=$(printf '%s' "$NX_ALLOW_DIR" | sed 's:/*$::')
+  [ -n "$allow_norm" ] || allow_norm="/"
+  if [ -n "$UPDATE_NSP" ]; then
+    echo "FAIL: NX_ALLOW_DIR ($NX_ALLOW_DIR) is set; refusing --update rather than overriding caller write restrictions." >&2
+    exit 5
+  fi
+  allow_lc=$(printf '%s' "$allow_norm" | tr 'A-Z' 'a-z')
+  if [ "$allow_lc" != "/" ] && [ "$allow_lc" != "/switch" ]; then
+    echo "FAIL: NX_ALLOW_DIR ($NX_ALLOW_DIR) does not permit disposable folder $SD_DIR; refusing without overriding caller write restrictions." >&2
+    exit 5
+  fi
+fi
 
 run_usb() { NX_TRANSPORT=usb "$BIN" "$@"; }
 run_lan() { NX_TRANSPORT=lan "$BIN" "$@"; }
@@ -147,8 +160,15 @@ echo "==> Checking host binary: $BIN"
 echo "==> Preflight over USB (idle HOME, no game, existing Wi-Fi LAN config)"
 ST_USB=$(run_usb status)
 [ "$(printf '%s' "$ST_USB" | json_get connected)" = "true" ] || { echo "FAIL: Switch not connected over USB" >&2; exit 3; }
-[ "$(printf '%s' "$ST_USB" | json_get running_title_id)" = "none" ] || { echo "FAIL: a game is running; close it first" >&2; exit 5; }
-[ "$(printf '%s' "$ST_USB" | json_get home_ready)" != "false" ] || { echo "FAIL: Switch HOME is not ready" >&2; exit 5; }
+RUNNING_TID=$(printf '%s' "$ST_USB" | json_get running_title_id)
+[ "$RUNNING_TID" = "none" ] || { echo "FAIL: refusing to run without idle HOME confirmation (running_title_id=${RUNNING_TID:-absent})" >&2; exit 5; }
+HOME_READY=$(printf '%s' "$ST_USB" | json_get home_ready)
+[ "$HOME_READY" = "true" ] || { echo "FAIL: refusing to run without positive home_ready=true (got ${HOME_READY:-absent})" >&2; exit 5; }
+FG_USB=$(printf '%s' "$ST_USB" | json_get foreground)
+if [ -n "$FG_USB" ] && [ "$FG_USB" != "home_or_system_dialog" ]; then
+  echo "FAIL: refusing to run while foreground=$FG_USB (expected home_or_system_dialog)" >&2
+  exit 5
+fi
 BAT=$(printf '%s' "$ST_USB" | json_get battery_percent)
 [ -n "$BAT" ] && [ "$BAT" -ge 20 ] || { echo "FAIL: battery too low ($BAT%)" >&2; exit 5; }
 OLD_BUILD_JSON=$(run_usb build-id)
@@ -335,8 +355,13 @@ for sz in 0 64 512 65536 $((8 * 1024 * 1024)); do
   sd="$SD_DIR/lan_${sz}.bin"
   if [ "$sz" -eq 0 ]; then : > "$f"; else head -c "$sz" /dev/urandom > "$f"; fi
   want=$(sha256_local "$f")
-  CREATED_FILES+=("$sd")
-  push_out=$(run_lan push "$f" "$sd")
+  push_rc=0
+  push_out=$(run_lan push "$f" "$sd") || push_rc=$?
+  # Register only on success or ambiguous disconnect (3); never delete a pre-existing file on collision/refusal (5).
+  if [ "$push_rc" -eq 0 ] || [ "$push_rc" -eq 3 ]; then
+    CREATED_FILES+=("$sd")
+  fi
+  [ "$push_rc" -eq 0 ] || exit "$push_rc"
   [ "$(printf '%s' "$push_out" | json_get sha256)" = "$want" ] || { echo "FAIL: LAN push sha mismatch ($sz)" >&2; exit 1; }
   hash_out=$(run_lan hash "$sd")
   [ "$(printf '%s' "$hash_out" | json_get sha256)" = "$want" ] || { echo "FAIL: LAN hash mismatch ($sz)" >&2; exit 1; }
@@ -349,8 +374,12 @@ done
 echo "==> Testing paced LAN transfer (--limit-rate 256K, 128 KiB)"
 head -c $((128 * 1024)) /dev/urandom > "$TMP/paced.bin"
 want_p=$(sha256_local "$TMP/paced.bin")
-CREATED_FILES+=("$SD_DIR/paced.bin")
-run_lan push --limit-rate 256K "$TMP/paced.bin" "$SD_DIR/paced.bin" >/dev/null
+paced_rc=0
+run_lan push --limit-rate 256K "$TMP/paced.bin" "$SD_DIR/paced.bin" >/dev/null || paced_rc=$?
+if [ "$paced_rc" -eq 0 ] || [ "$paced_rc" -eq 3 ]; then
+  CREATED_FILES+=("$SD_DIR/paced.bin")
+fi
+[ "$paced_rc" -eq 0 ] || exit "$paced_rc"
 paced_hash=$(run_lan hash "$SD_DIR/paced.bin")
 [ "$(printf '%s' "$paced_hash" | json_get sha256)" = "$want_p" ] || { echo "FAIL: paced LAN hash mismatch" >&2; exit 1; }
 run_lan rm --yes "$SD_DIR/paced.bin" >/dev/null
@@ -361,12 +390,22 @@ printf 'lan-a1-%s\n' "$$" > "$TMP/a1.bin"
 printf 'lan-a2-%s\n' "$$" > "$TMP/a2.bin"
 printf 'lan-b1-%s\n' "$$" > "$TMP/b1.bin"
 printf 'lan-b2-%s\n' "$$" > "$TMP/b2.bin"
-CREATED_FILES+=("$SD_DIR/a.bin" "$SD_DIR/b.bin" "$SD_DIR/a.bak" "$SD_DIR/b.bak")
-run_lan push "$TMP/a1.bin" "$SD_DIR/a.bin" >/dev/null
-run_lan push "$TMP/b1.bin" "$SD_DIR/b.bin" >/dev/null
+a_rc=0
+run_lan push "$TMP/a1.bin" "$SD_DIR/a.bin" >/dev/null || a_rc=$?
+if [ "$a_rc" -eq 0 ] || [ "$a_rc" -eq 3 ]; then CREATED_FILES+=("$SD_DIR/a.bin"); fi
+[ "$a_rc" -eq 0 ] || exit "$a_rc"
+b_rc=0
+run_lan push "$TMP/b1.bin" "$SD_DIR/b.bin" >/dev/null || b_rc=$?
+if [ "$b_rc" -eq 0 ] || [ "$b_rc" -eq 3 ]; then CREATED_FILES+=("$SD_DIR/b.bin"); fi
+[ "$b_rc" -eq 0 ] || exit "$b_rc"
+rs_rc=0
 run_lan replace-set --yes \
   --file "$TMP/a2.bin" "$SD_DIR/a.bin" --expect-sha256 "$(sha256_local "$TMP/a1.bin")" --sd-backup "$SD_DIR/a.bak" \
-  --file "$TMP/b2.bin" "$SD_DIR/b.bin" --expect-sha256 "$(sha256_local "$TMP/b1.bin")" --sd-backup "$SD_DIR/b.bak" >/dev/null
+  --file "$TMP/b2.bin" "$SD_DIR/b.bin" --expect-sha256 "$(sha256_local "$TMP/b1.bin")" --sd-backup "$SD_DIR/b.bak" >/dev/null || rs_rc=$?
+if [ "$rs_rc" -eq 0 ] || [ "$rs_rc" -eq 3 ]; then
+  CREATED_FILES+=("$SD_DIR/a.bak" "$SD_DIR/b.bak")
+fi
+[ "$rs_rc" -eq 0 ] || exit "$rs_rc"
 ha_out=$(run_lan hash "$SD_DIR/a.bin")
 hb_out=$(run_lan hash "$SD_DIR/b.bin")
 [ "$(printf '%s' "$ha_out" | json_get sha256)" = "$(sha256_local "$TMP/a2.bin")" ] || { echo "FAIL: replace-set a.bin mismatch" >&2; exit 1; }

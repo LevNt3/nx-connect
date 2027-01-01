@@ -39,13 +39,27 @@ done
 if [ "$ALLOW_LAN" -eq 0 ]; then
   export NX_TRANSPORT=usb
 fi
-unset NX_ALLOW_DIR NX_LIMIT_RATE
 
 START_TS=$(date +%s)
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/nx-hwcheck.XXXXXX")
 SD_DIR="/switch/nx-hwcheck-$(date -u +%Y%m%d%H%M%S)-$$"
 CREATED_FILES=()
 CREATED_DIR=0
+
+# Preserve caller NX_ALLOW_DIR and NX_LIMIT_RATE; fail closed if NX_ALLOW_DIR conflicts with this run.
+if [ -n "${NX_ALLOW_DIR:-}" ]; then
+  allow_norm=$(printf '%s' "$NX_ALLOW_DIR" | sed 's:/*$::')
+  [ -n "$allow_norm" ] || allow_norm="/"
+  if [ -n "$UPDATE_NSP" ]; then
+    echo "FAIL: NX_ALLOW_DIR ($NX_ALLOW_DIR) is set; refusing --update rather than overriding caller write restrictions." >&2
+    exit 5
+  fi
+  allow_lc=$(printf '%s' "$allow_norm" | tr 'A-Z' 'a-z')
+  if [ "$allow_lc" != "/" ] && [ "$allow_lc" != "/switch" ]; then
+    echo "FAIL: NX_ALLOW_DIR ($NX_ALLOW_DIR) does not permit disposable folder $SD_DIR; refusing without overriding caller write restrictions." >&2
+    exit 5
+  fi
+fi
 
 run_nx() { "$BIN" "$@"; }
 
@@ -92,13 +106,18 @@ if [ "$ALLOW_LAN" -eq 0 ]; then
   [ "$(printf '%s' "$ST" | json_get transport)" = "usb" ] || { echo "FAIL: expected USB transport" >&2; exit 1; }
 fi
 TITLE=$(printf '%s' "$ST" | json_get running_title_id)
-if [ -n "$TITLE" ] && [ "$TITLE" != "none" ]; then
-  echo "FAIL: refusing to run while title $TITLE is active" >&2
+if [ "$TITLE" != "none" ]; then
+  echo "FAIL: refusing to run without idle HOME confirmation (running_title_id=${TITLE:-absent})" >&2
   exit 5
 fi
 HOME_READY=$(printf '%s' "$ST" | json_get home_ready)
-if [ "$HOME_READY" = "false" ]; then
-  echo "FAIL: Switch HOME is not ready" >&2
+if [ "$HOME_READY" != "true" ]; then
+  echo "FAIL: refusing to run without positive home_ready=true (got ${HOME_READY:-absent})" >&2
+  exit 5
+fi
+FG=$(printf '%s' "$ST" | json_get foreground)
+if [ -n "$FG" ] && [ "$FG" != "home_or_system_dialog" ]; then
+  echo "FAIL: refusing to run while foreground=$FG (expected home_or_system_dialog)" >&2
   exit 5
 fi
 
