@@ -56,6 +56,7 @@ $null = $srv.BeginInvoke()
 $raw = Get-Content -Raw $installPs1
 function Run-Ps1($sub) {
   $script = $raw -replace 'https://github.com/.*/download', "http://127.0.0.1:$port/$sub"
+  if ($script -notmatch 'http://127\.0\.0\.1:') { throw 'failed to rewrite install.ps1 URL to loopback' }
   Invoke-Expression $script
 }
 
