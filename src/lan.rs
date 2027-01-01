@@ -980,6 +980,21 @@ pub fn diagnose_lan_values(
             "lan_disabled",
             "Wi-Fi LAN control is disabled on the Switch (missing or disabled lan.ini).",
         )
+    } else if (tcp_probe.failed() && udp_discovery == DiscoveryProbe::Ok)
+        || (home_state == "not_connected" && (listening || tcp_probe == TcpProbe::Ok || udp_discovery == DiscoveryProbe::Ok))
+    {
+        if tcp_probe.failed() && udp_discovery == DiscoveryProbe::Ok {
+            evidence.push("Captured probes conflict: direct TCP probe failed while UDP discovery/session succeeded.");
+        }
+        if home_state == "not_connected" {
+            evidence.push("Captured status reports connected=false while LAN status/probes indicate an active listener or session.");
+        }
+        caveats.push("Mixed or stale captures from different sessions, hosts, or networks cannot establish a single root cause.");
+        next_steps.push("Re-capture `NX_TRANSPORT=usb nx-connect status`, `NX_TRANSPORT=usb nx-connect lan-status`, TCP reachability, and `NX_TRANSPORT=lan nx-connect status` from the same host and session, then re-run `lan-diagnose`.");
+        (
+            "inconsistent_evidence",
+            "Captured status, lan-status, and probe results contradict each other (likely from different sessions or hosts).",
+        )
     } else if matches!(link_state, Some("down" | "connecting"))
         || !has_switch_ip
         || (!listening && link_state != Some("connected"))
@@ -1018,8 +1033,14 @@ pub fn diagnose_lan_values(
             "different_network",
             "Switch and host appear to be on different Wi-Fi networks (or have mismatched shared tokens).",
         )
-    } else if tcp_probe == TcpProbe::Ok && udp_discovery.failed() {
-        evidence.push("Direct TCP probe to the Switch LAN port succeeded, proving IP reachability and an active listener.");
+    } else if (tcp_probe == TcpProbe::Ok && udp_discovery.failed())
+        || matches!(udp_discovery, DiscoveryProbe::AuthFailed | DiscoveryProbe::Forbidden)
+    {
+        if tcp_probe == TcpProbe::Ok {
+            evidence.push("Direct TCP probe to the Switch LAN port succeeded, proving IP reachability and an active listener.");
+        } else {
+            evidence.push("HTTP 401/403 response implies TCP reached the Switch LAN listener.");
+        }
         match udp_discovery {
             DiscoveryProbe::Timeout => {
                 evidence.push("UDP discovery timed out despite TCP reachability.");
@@ -1046,23 +1067,42 @@ pub fn diagnose_lan_values(
         if tcp_probe == TcpProbe::Ok {
             evidence.push("Direct TCP probe also succeeded.");
         }
-        next_steps.push("LAN transport is verified reachable; proceed with read-only status or hardware checks as needed.");
+        if !is_v2 {
+            caveats.push("Running on legacy v1 lan-status: real link_state and network_match are unavailable if Wi-Fi drops later.");
+        }
+        if matches!(home_state, "game_running" | "system_message" | "not_ready") {
+            next_steps.push("LAN transport is reachable, but close active games/dialogs and confirm idle HOME before running updates or write checks.");
+        } else {
+            next_steps.push("LAN transport is verified reachable; proceed with read-only status or hardware checks as needed.");
+        }
         ("healthy", "Captured LAN status and probe results are healthy.")
     } else if !is_v2 && tcp_probe != TcpProbe::Ok {
         if tcp_probe.failed() {
             evidence.push("Direct TCP probe failed against a legacy v1 lan-status report.");
-            caveats.push("Do not assume router/AP client isolation from reachability alone: v1 lan-status cannot rule out a down/stale Wi-Fi link or a different SSID.");
-        } else {
-            evidence.push("No TCP/discovery probe result supplied alongside legacy v1 lan-status.");
+        }
+        if udp_discovery == DiscoveryProbe::Timeout {
+            evidence.push("UDP discovery/session timed out against a legacy v1 lan-status report.");
+        }
+        if !tcp_probe.failed() && udp_discovery == DiscoveryProbe::Unknown {
+            evidence.push("No TCP or UDP discovery probe result was supplied alongside legacy v1 lan-status.");
+        }
+        if tcp_probe.failed() || udp_discovery == DiscoveryProbe::Timeout {
+            caveats.push("Do not assume router/AP client isolation from reachability alone: v1 lan-status cannot rule out a down/stale Wi-Fi link, a different SSID, or host-local firewall/routing.");
         }
         next_steps.push("Check the Switch's active Wi-Fi connection and SSID in System Settings -> Internet.");
-        next_steps.push("Update the Switch module over USB to v2 lan-status (or run a read-only TCP reachability probe from the host) before changing router settings.");
+        if tcp_probe == TcpProbe::Unknown {
+            next_steps.push("Run a read-only TCP reachability probe from the host to the Switch LAN port to separate IP unreachability from UDP discovery blocking.");
+        }
+        next_steps.push("Update the Switch module over USB to v2 lan-status for real nifm link_state and keyed SSID matching before changing router settings.");
         (
             "legacy_unknown_link",
             "Legacy v1 lan-status reports listening=true, but real Wi-Fi link state and network match are unknown.",
         )
     } else if tcp_probe.failed() {
         evidence.push("Switch reports v2 link_state=connected and listening=true, yet the direct TCP probe failed.");
+        if udp_discovery == DiscoveryProbe::Timeout {
+            evidence.push("UDP discovery/session also timed out.");
+        }
         if network_match == Some("unknown") {
             caveats.push("network_match is unknown (e.g. wired host, non-Linux host, or no local token), so Switch and host could still be on different SSIDs or VLANs.");
         }
@@ -1073,6 +1113,15 @@ pub fn diagnose_lan_values(
         (
             "unreachable_despite_listener",
             "Switch reports a live connected link and active LAN listener, but direct TCP from the host failed.",
+        )
+    } else if udp_discovery == DiscoveryProbe::Timeout {
+        evidence.push("Switch reports v2 link_state=connected and listening=true, and UDP discovery timed out while direct TCP reachability was not tested.");
+        caveats.push("Without a direct TCP probe, UDP discovery timeout cannot separate IP/routing unreachability from UDP broadcast filtering or token/allow_cidr mismatch.");
+        next_steps.push("Test direct TCP reachability to the Switch LAN port from the host (read-only, no update).");
+        next_steps.push("If TCP succeeds, set `nx-connect lan-host <switch_ip>` and verify host firewall UDP rules and allow_cidr/token sync.");
+        (
+            "discovery_failed_tcp_untested",
+            "UDP discovery timed out on a connected v2 Switch, and direct TCP reachability has not been checked yet.",
         )
     } else {
         if tcp_probe == TcpProbe::Ok {
@@ -1642,11 +1691,45 @@ mod tests {
         let caveats_txt = r_unreach["caveats"].to_string().to_lowercase();
         assert!(caveats_txt.contains("does not prove ap/client isolation"));
 
-        // 5. discovery_failed_after_tcp_ok (timeout, 401, 403) + healthy + ready_for_probe.
+        // 5. discovery_failed_after_tcp_ok (timeout, 401, 403) + mixed/partial evidence + healthy + ready_for_probe.
         for d in [DiscoveryProbe::Timeout, DiscoveryProbe::AuthFailed, DiscoveryProbe::Forbidden] {
             let r_disc = diagnose_lan_values(&v2_ok, Some(&v050_status), TcpProbe::Ok, d).unwrap();
             assert_eq!(r_disc["classification"], "discovery_failed_after_tcp_ok");
         }
+        // 401/403 without explicit --tcp still classifies as discovery_failed_after_tcp_ok (HTTP implies TCP ok).
+        assert_eq!(
+            diagnose_lan_values(&v2_ok, Some(&v050_status), TcpProbe::Unknown, DiscoveryProbe::AuthFailed).unwrap()["classification"],
+            "discovery_failed_after_tcp_ok"
+        );
+        // UDP timeout without TCP probe on v2 -> discovery_failed_tcp_untested (never ready_for_probe!).
+        assert_eq!(
+            diagnose_lan_values(&v2_ok, Some(&v050_status), TcpProbe::Unknown, DiscoveryProbe::Timeout).unwrap()["classification"],
+            "discovery_failed_tcp_untested"
+        );
+        // Contradictory probes (TCP failed + discovery ok) or connected=false + active listener -> inconsistent_evidence.
+        assert_eq!(
+            diagnose_lan_values(&v2_ok, Some(&v050_status), TcpProbe::Unreachable, DiscoveryProbe::Ok).unwrap()["classification"],
+            "inconsistent_evidence"
+        );
+        let st_disc = json!({"connected": false, "lan_support": true});
+        assert_eq!(
+            diagnose_lan_values(&v2_ok, Some(&st_disc), TcpProbe::Ok, DiscoveryProbe::Ok).unwrap()["classification"],
+            "inconsistent_evidence"
+        );
+        // Jan 1 failure reconstruction: v0.5.0 listener + TCP unreachable + discovery timeout -> legacy_unknown_link mentioning both probes.
+        let r_jan1 = diagnose_lan_values(&v050_lan, Some(&v050_status), TcpProbe::Unreachable, DiscoveryProbe::Timeout).unwrap();
+        assert_eq!(r_jan1["classification"], "legacy_unknown_link");
+        let ev_jan1 = r_jan1["evidence"].to_string();
+        assert!(ev_jan1.contains("Direct TCP probe failed") && ev_jan1.contains("UDP discovery/session timed out"));
+        // Successful legacy Wi-Fi case: healthy + v1 caveat, and non-idle HOME avoids contradictory next_steps.
+        let r_leg_ok = diagnose_lan_values(&v050_lan, Some(&v050_status), TcpProbe::Ok, DiscoveryProbe::Ok).unwrap();
+        assert_eq!(r_leg_ok["classification"], "healthy");
+        assert!(r_leg_ok["caveats"].to_string().contains("legacy v1"));
+        let st_game = json!({"connected": true, "lan_support": true, "home_ready": true, "running_title_id": "0100cd801ce5e000", "foreground": "game"});
+        let r_game_ok = diagnose_lan_values(&v2_ok, Some(&st_game), TcpProbe::Ok, DiscoveryProbe::Ok).unwrap();
+        assert_eq!(r_game_ok["classification"], "healthy");
+        assert!(r_game_ok["next_steps"].to_string().contains("close active games/dialogs"));
+
         assert_eq!(diagnose_lan_values(&v2_ok, Some(&v050_status), TcpProbe::Ok, DiscoveryProbe::Ok).unwrap()["classification"], "healthy");
         assert_eq!(diagnose_lan_values(&v2_ok, Some(&v050_status), TcpProbe::Unknown, DiscoveryProbe::Unknown).unwrap()["classification"], "ready_for_probe");
 
