@@ -39,13 +39,15 @@ fi
 LAN_JSON="${HOME}/.config/nx-connect/lan.json"
 [ -f "$LAN_JSON" ] || { echo "FAIL: $LAN_JSON not found; run lan-setup over USB first (this script will not modify credentials)" >&2; exit 5; }
 
+unset NX_ALLOW_DIR NX_LIMIT_RATE
+
 TMP=$(mktemp -d -t nx-hw-lan-XXXXXX)
 SD_DIR="/switch/nx-lancheck-$(date -u +%Y%m%d%H%M%S)-$$"
 CREATED_DIR=0
 CREATED_FILES=()
 BACKUP_NSP=""
 UPDATED=0
-FAILED=0
+REBOOTED_TO_NEW=0
 REBOOTS=0
 START_TS=$(date +%s)
 
@@ -58,7 +60,12 @@ import json, sys
 d = json.load(sys.stdin)
 v = d
 for k in sys.argv[1].split("."):
-    v = v[k]
+    if isinstance(v, dict):
+        v = v.get(k)
+    elif isinstance(v, list):
+        v = v[int(k)]
+    else:
+        v = None
 print(json.dumps(v) if isinstance(v, (dict, list)) else ("true" if v is True else "false" if v is False else "" if v is None else v))
 ' "$1"
 }
@@ -75,22 +82,47 @@ expect_exit() {
   fi
 }
 
+cleanup_sd() {
+  if [ "$CREATED_DIR" -eq 1 ]; then
+    echo "==> Cleaning up disposable SD files: $SD_DIR"
+    local i
+    for ((i=${#CREATED_FILES[@]}-1; i>=0; i--)); do
+      run_lan rm --yes "${CREATED_FILES[$i]}" >/dev/null 2>&1 || run_usb rm --yes "${CREATED_FILES[$i]}" >/dev/null 2>&1 || true
+    done
+    run_lan rm --yes "$SD_DIR" >/dev/null 2>&1 || run_usb rm --yes "$SD_DIR" >/dev/null 2>&1 || true
+    CREATED_DIR=0
+  fi
+}
+
 cleanup() {
   local rc=$?
   set +e
-  if [ "$CREATED_DIR" -eq 1 ]; then
-    echo "==> Cleaning up disposable SD files: $SD_DIR"
-    for f in "${CREATED_FILES[@]}"; do
-      run_lan rm --yes "$f" >/dev/null 2>&1 || run_usb rm --yes "$f" >/dev/null 2>&1
-    done
-    run_lan rm --yes "$SD_DIR" >/dev/null 2>&1 || run_usb rm --yes "$SD_DIR" >/dev/null 2>&1
-  fi
+  cleanup_sd
   if [ "$rc" -ne 0 ] && [ "$UPDATED" -eq 1 ] && [ -n "$BACKUP_NSP" ] && [ -f "$BACKUP_NSP" ]; then
     if [ "$ROLLBACK_ON_FAIL" -eq 1 ]; then
       echo "==> FAIL triggered --rollback-on-fail: restoring backed-up module over USB" >&2
-      if run_usb update "$BACKUP_NSP" >/dev/null 2>&1 && run_usb reboot --yes >/dev/null 2>&1; then
-        echo "    rollback completed; running build: $(run_usb build-id 2>/dev/null || true)" >&2
-      else
+      local rb_ok=0 rb_sha="" rb_out="" rb_build=""
+      if run_usb update "$BACKUP_NSP" >/dev/null 2>&1; then
+        rb_out=$(run_usb hash /atmosphere/contents/420000004e584301/exefs.nsp 2>/dev/null || true)
+        [ -n "$rb_out" ] && rb_sha=$(printf '%s' "$rb_out" | json_get sha256 2>/dev/null || true)
+        if [ "$rb_sha" = "$OLD_SD_SHA" ]; then
+          if [ "$REBOOTED_TO_NEW" -eq 0 ]; then
+            rb_ok=1
+            echo "    pre-reboot rollback completed (0 reboots); SD exefs.nsp restored to $OLD_SD_SHA" >&2
+          else
+            REBOOTS=$((REBOOTS + 1))
+            if run_usb reboot --yes >/dev/null 2>&1; then
+              rb_out=$(run_usb build-id 2>/dev/null || true)
+              [ -n "$rb_out" ] && rb_build=$(printf '%s' "$rb_out" | json_get build 2>/dev/null || true)
+              if [ "$rb_build" = "$OLD_BUILD" ]; then
+                rb_ok=1
+                echo "    rollback completed; running build verified: $rb_build" >&2
+              fi
+            fi
+          fi
+        fi
+      fi
+      if [ "$rb_ok" -ne 1 ]; then
         echo "    automatic rollback failed! Restore manually via Hekate UMS: $BACKUP_NSP -> /atmosphere/contents/420000004e584301/exefs.nsp" >&2
       fi
     else
@@ -103,7 +135,7 @@ cleanup() {
     local dt=$(( $(date +%s) - START_TS ))
     echo "PASS: all Wi-Fi LAN hardware checks succeeded in ${dt}s (reboots: $REBOOTS)"
   else
-    echo "FAIL: Wi-Fi LAN hardware verification failed (exit $rc)" >&2
+    echo "FAIL: Wi-Fi LAN hardware verification failed (exit $rc, reboots: $REBOOTS)" >&2
   fi
   exit "$rc"
 }
@@ -116,10 +148,13 @@ echo "==> Preflight over USB (idle HOME, no game, existing Wi-Fi LAN config)"
 ST_USB=$(run_usb status)
 [ "$(printf '%s' "$ST_USB" | json_get connected)" = "true" ] || { echo "FAIL: Switch not connected over USB" >&2; exit 3; }
 [ "$(printf '%s' "$ST_USB" | json_get running_title_id)" = "none" ] || { echo "FAIL: a game is running; close it first" >&2; exit 5; }
+[ "$(printf '%s' "$ST_USB" | json_get home_ready)" != "false" ] || { echo "FAIL: Switch HOME is not ready" >&2; exit 5; }
 BAT=$(printf '%s' "$ST_USB" | json_get battery_percent)
 [ -n "$BAT" ] && [ "$BAT" -ge 20 ] || { echo "FAIL: battery too low ($BAT%)" >&2; exit 5; }
-OLD_BUILD=$(run_usb build-id | json_get build)
-OLD_SD_SHA=$(run_usb hash /atmosphere/contents/420000004e584301/exefs.nsp | json_get sha256)
+OLD_BUILD_JSON=$(run_usb build-id)
+OLD_BUILD=$(printf '%s' "$OLD_BUILD_JSON" | json_get build)
+OLD_SD_HASH_JSON=$(run_usb hash /atmosphere/contents/420000004e584301/exefs.nsp)
+OLD_SD_SHA=$(printf '%s' "$OLD_SD_HASH_JSON" | json_get sha256)
 echo "    USB OK: build=$OLD_BUILD exefs_sha256=$OLD_SD_SHA battery=${BAT}%"
 
 LAN_INFO=$(run_usb lan-status)
@@ -156,16 +191,21 @@ if [ -n "$UPDATE_NSP" ]; then
   NEW_BUILD=$(printf '%s' "$UPD" | json_get installed)
   [ -n "$BACKUP_NSP" ] && [ -f "$BACKUP_NSP" ] || { echo "FAIL: missing backup after update" >&2; exit 1; }
   [ "$(sha256_local "$BACKUP_NSP")" = "$OLD_SD_SHA" ] || { echo "FAIL: backup SHA-256 mismatch!" >&2; exit 1; }
-  [ "$(run_usb hash /atmosphere/contents/420000004e584301/exefs.nsp | json_get sha256)" = "$WANT_NSP_SHA" ] || { echo "FAIL: written exefs.nsp SHA-256 mismatch!" >&2; exit 1; }
+  # Mark updated before verifying SD readback so a mismatched write is rolled back without rebooting.
   UPDATED=1
+  WRITTEN_JSON=$(run_usb hash /atmosphere/contents/420000004e584301/exefs.nsp)
+  [ "$(printf '%s' "$WRITTEN_JSON" | json_get sha256)" = "$WANT_NSP_SHA" ] || { echo "FAIL: written exefs.nsp SHA-256 mismatch!" >&2; exit 1; }
   echo "    backup verified: $BACKUP_NSP"
 
   echo "==> Rebooting Switch once into Atmosphere PKG3 emuMMC"
   REBOOTS=$((REBOOTS + 1))
+  REBOOTED_TO_NEW=1
   REB=$(run_usb reboot --yes)
   [ "$(printf '%s' "$REB" | json_get reconnected)" = "true" ] || { echo "FAIL: reboot did not reconnect" >&2; exit 1; }
   [ "$(printf '%s' "$REB" | json_get running)" = "$NEW_BUILD" ] || { echo "FAIL: running build mismatch after reboot" >&2; exit 1; }
   run_usb wait --timeout 60 --settle 2 >/dev/null
+  CUR_BUILD_JSON=$(run_usb build-id)
+  [ "$(printf '%s' "$CUR_BUILD_JSON" | json_get build)" = "$NEW_BUILD" ] || { echo "FAIL: post-wait build-id mismatch" >&2; exit 1; }
   echo "    running build verified: $NEW_BUILD"
 
   echo "==> Waiting for Switch LAN listener after reboot"
@@ -295,9 +335,11 @@ for sz in 0 64 512 65536 $((8 * 1024 * 1024)); do
   sd="$SD_DIR/lan_${sz}.bin"
   if [ "$sz" -eq 0 ]; then : > "$f"; else head -c "$sz" /dev/urandom > "$f"; fi
   want=$(sha256_local "$f")
-  [ "$(run_lan push "$f" "$sd" | json_get sha256)" = "$want" ] || { echo "FAIL: LAN push sha mismatch ($sz)" >&2; exit 1; }
   CREATED_FILES+=("$sd")
-  [ "$(run_lan hash "$sd" | json_get sha256)" = "$want" ] || { echo "FAIL: LAN hash mismatch ($sz)" >&2; exit 1; }
+  push_out=$(run_lan push "$f" "$sd")
+  [ "$(printf '%s' "$push_out" | json_get sha256)" = "$want" ] || { echo "FAIL: LAN push sha mismatch ($sz)" >&2; exit 1; }
+  hash_out=$(run_lan hash "$sd")
+  [ "$(printf '%s' "$hash_out" | json_get sha256)" = "$want" ] || { echo "FAIL: LAN hash mismatch ($sz)" >&2; exit 1; }
   run_lan pull "$sd" "$TMP/pull_${sz}.bin" >/dev/null
   cmp -s "$f" "$TMP/pull_${sz}.bin" || { echo "FAIL: LAN pull mismatch ($sz)" >&2; exit 1; }
   run_lan rm --yes "$sd" >/dev/null
@@ -307,9 +349,10 @@ done
 echo "==> Testing paced LAN transfer (--limit-rate 256K, 128 KiB)"
 head -c $((128 * 1024)) /dev/urandom > "$TMP/paced.bin"
 want_p=$(sha256_local "$TMP/paced.bin")
-run_lan push --limit-rate 256K "$TMP/paced.bin" "$SD_DIR/paced.bin" >/dev/null
 CREATED_FILES+=("$SD_DIR/paced.bin")
-[ "$(run_lan hash "$SD_DIR/paced.bin" | json_get sha256)" = "$want_p" ] || { echo "FAIL: paced LAN hash mismatch" >&2; exit 1; }
+run_lan push --limit-rate 256K "$TMP/paced.bin" "$SD_DIR/paced.bin" >/dev/null
+paced_hash=$(run_lan hash "$SD_DIR/paced.bin")
+[ "$(printf '%s' "$paced_hash" | json_get sha256)" = "$want_p" ] || { echo "FAIL: paced LAN hash mismatch" >&2; exit 1; }
 run_lan rm --yes "$SD_DIR/paced.bin" >/dev/null
 unset 'CREATED_FILES[${#CREATED_FILES[@]}-1]'
 
@@ -318,17 +361,24 @@ printf 'lan-a1-%s\n' "$$" > "$TMP/a1.bin"
 printf 'lan-a2-%s\n' "$$" > "$TMP/a2.bin"
 printf 'lan-b1-%s\n' "$$" > "$TMP/b1.bin"
 printf 'lan-b2-%s\n' "$$" > "$TMP/b2.bin"
-run_lan push "$TMP/a1.bin" "$SD_DIR/a.bin" >/dev/null; CREATED_FILES+=("$SD_DIR/a.bin")
-run_lan push "$TMP/b1.bin" "$SD_DIR/b.bin" >/dev/null; CREATED_FILES+=("$SD_DIR/b.bin")
+CREATED_FILES+=("$SD_DIR/a.bin" "$SD_DIR/b.bin" "$SD_DIR/a.bak" "$SD_DIR/b.bak")
+run_lan push "$TMP/a1.bin" "$SD_DIR/a.bin" >/dev/null
+run_lan push "$TMP/b1.bin" "$SD_DIR/b.bin" >/dev/null
 run_lan replace-set --yes \
   --file "$TMP/a2.bin" "$SD_DIR/a.bin" --expect-sha256 "$(sha256_local "$TMP/a1.bin")" --sd-backup "$SD_DIR/a.bak" \
   --file "$TMP/b2.bin" "$SD_DIR/b.bin" --expect-sha256 "$(sha256_local "$TMP/b1.bin")" --sd-backup "$SD_DIR/b.bak" >/dev/null
-CREATED_FILES+=("$SD_DIR/a.bak" "$SD_DIR/b.bak")
-[ "$(run_lan hash "$SD_DIR/a.bin" | json_get sha256)" = "$(sha256_local "$TMP/a2.bin")" ] || { echo "FAIL: replace-set a.bin mismatch" >&2; exit 1; }
-[ "$(run_lan hash "$SD_DIR/b.bin" | json_get sha256)" = "$(sha256_local "$TMP/b2.bin")" ] || { echo "FAIL: replace-set b.bin mismatch" >&2; exit 1; }
+ha_out=$(run_lan hash "$SD_DIR/a.bin")
+hb_out=$(run_lan hash "$SD_DIR/b.bin")
+[ "$(printf '%s' "$ha_out" | json_get sha256)" = "$(sha256_local "$TMP/a2.bin")" ] || { echo "FAIL: replace-set a.bin mismatch" >&2; exit 1; }
+[ "$(printf '%s' "$hb_out" | json_get sha256)" = "$(sha256_local "$TMP/b2.bin")" ] || { echo "FAIL: replace-set b.bin mismatch" >&2; exit 1; }
 
 if [ -n "$OLD_BIN" ]; then
   echo "==> Checking older host compatibility over LAN & USB: $OLD_BIN"
-  [ "$(NX_TRANSPORT=lan "$OLD_BIN" status | json_get transport)" = "lan" ] || { echo "FAIL: old host LAN status failed" >&2; exit 1; }
-  [ "$(NX_TRANSPORT=usb "$OLD_BIN" status | json_get transport)" = "usb" ] || { echo "FAIL: old host USB status failed" >&2; exit 1; }
+  old_lan=$(NX_TRANSPORT=lan "$OLD_BIN" status)
+  old_usb=$(NX_TRANSPORT=usb "$OLD_BIN" status)
+  [ "$(printf '%s' "$old_lan" | json_get transport)" = "lan" ] || { echo "FAIL: old host LAN status failed" >&2; exit 1; }
+  [ "$(printf '%s' "$old_usb" | json_get transport)" = "usb" ] || { echo "FAIL: old host USB status failed" >&2; exit 1; }
 fi
+
+cleanup_sd
+expect_exit 4 run_lan ls "$SD_DIR"
