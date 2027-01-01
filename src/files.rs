@@ -322,7 +322,12 @@ impl Transfer {
         let mut offset = 0u64;
         let mut limiter = self.rate_limit.map(RateLimiter::new);
         let sub_step = match self.rate_limit {
-            Some(bps) if bps < 512 * 1024 => PACED_SUBCHUNK,
+            Some(bps) if bps < 512 * 1024 => {
+                // Keep paced sends frequent enough (<1 s gap) even at low --limit-rate (e.g. 1K-8K)
+                // while remaining 512-byte USB-packet aligned.
+                let target = (bps / 2).clamp(512, PACED_SUBCHUNK as u64) as usize;
+                (target & !511).max(512)
+            }
             _ => STREAM_CHUNK,
         };
         while offset < size {
@@ -492,8 +497,13 @@ pub fn transfer_with(
     let mut tx = Transfer::open(false)?;
     tx.set_rate_limit(rate);
     let result = tx.copy(remote, file, upload, size);
-    if result.is_err() {
-        let _ = tx.control(ABORT, 0, &[]);
+    if let Err(ref err) = result {
+        // On a dead LAN socket, the Switch resets on TCP close; avoid stalling on ABORT.
+        let skip_abort = matches!(tx.usb, Usb::Lan(_))
+            && crate::classify_error(&**err) == crate::ExitKind::Disconnected;
+        if !skip_abort {
+            let _ = tx.control(ABORT, 0, &[]);
+        }
     } else if let Some(temp) = tmp {
         temp.persist_noclobber(local)?;
     }

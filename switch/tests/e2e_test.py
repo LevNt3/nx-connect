@@ -517,6 +517,39 @@ def run_all(nx_bin: Path, server_bin: Path):
             assert r_old_force.returncode == 5
         ok("close --yes --title refusals, match termination, and cap=11 close/force-reboot refusal")
 
+        # 19. Old/new lan-status compatibility: cap=4 refusal, v1 fallback (cap=10/12), v2 Wi-Fi/Ethernet/down
+        with run_server(server_bin, sd8, ["--cap", "4"]) as srv:
+            r_no_lan = cli(nx_bin, srv.port, ["lan-status"], base_env)
+            assert r_no_lan.returncode == 5, (r_no_lan.returncode, r_no_lan.stderr)
+        with run_server(server_bin, sd8, ["--cap", "10", "--lan-v1-only"]) as srv:
+            r_v1 = cli(nx_bin, srv.port, ["lan-status"], base_env)
+            assert r_v1.returncode == 0, r_v1.stderr
+            st = json.loads(r_v1.stdout)
+            assert st["enabled"] is True and st["listening"] is True and st["switch_ip"] == "127.0.0.1"
+            assert "link_state" not in st and "network_match" not in st
+        with run_server(server_bin, sd8, ["--cap", "12", "--lan-v1-only"]) as srv:
+            r_v1_12 = cli(nx_bin, srv.port, ["lan-status"], base_env)
+            assert r_v1_12.returncode == 0, r_v1_12.stderr
+            st = json.loads(r_v1_12.stdout)
+            assert st["listening"] is True and "link_state" not in st
+        with run_server(server_bin, sd8, ["--cap", "12"]) as srv:
+            r_v2 = cli(nx_bin, srv.port, ["lan-status"], base_env)
+            assert r_v2.returncode == 0, r_v2.stderr
+            st = json.loads(r_v2.stdout)
+            assert st["link_state"] == "connected" and st["connection_type"] == "wifi"
+            assert st["wifi_bars"] == 3 and st["network_match"] == "unknown"
+        with run_server(server_bin, sd8, ["--cap", "12", "--lan-ethernet"]) as srv:
+            r_eth = cli(nx_bin, srv.port, ["lan-status"], base_env)
+            assert r_eth.returncode == 0, r_eth.stderr
+            st = json.loads(r_eth.stdout)
+            assert st["connection_type"] == "ethernet" and "wifi_bars" not in st
+        with run_server(server_bin, sd8, ["--cap", "12", "--lan-down"]) as srv:
+            r_dn = cli(nx_bin, srv.port, ["lan-status"], base_env)
+            assert r_dn.returncode == 0, r_dn.stderr
+            st = json.loads(r_dn.stdout)
+            assert st["listening"] is False and st["switch_ip"] is None and st["link_state"] == "down"
+        ok("lan-status compatibility (cap=4 exit 5, v0.3.3..v0.5.0 v1 fallback, v2 wifi/ethernet/down)")
+
         print(f"\nALL {passed} END-TO-END SUITES PASSED")
     finally:
         shutil.rmtree(work, ignore_errors=True)
